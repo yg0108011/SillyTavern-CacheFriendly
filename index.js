@@ -153,6 +153,42 @@ function markExtVolatile(key, why) {
 
 function extAtEnd(p) { return p.position === extension_prompt_types.IN_CHAT && Number(p.depth) === 0; }
 
+// ── 1.7.10:静态大世界书检测 ────────────────────────────────────
+// 内容每轮不变、却以「深度(贴楼)」方式插在窗口后面的大条目,每轮跟着新消息整体平移、
+// 全价计费,纯浪费。连续几轮签名不变就认定为静态,提示挪到「聊天前(常驻)」。
+const WI_SIG = new Map();    // entryId -> 上一轮签名
+const WI_STATIC = new Map(); // entryId -> { name, len, rounds }
+const WI_MIN_LEN = 1500;
+
+function trackStaticWI() {
+    const ctx = SillyTavern.getContext();
+    const entries = Array.isArray(ctx.worldInfo?.entries) ? ctx.worldInfo.entries : [];
+    for (const e of entries) {
+        if (!e || e.disable || e.disabled || e.constant) continue;
+        if (Number(e.position) !== AT_DEPTH) continue;
+        const text = String(e.content || '');
+        if (text.length < WI_MIN_LEN) continue;
+        if (hasMacro(text)) continue;   // 带变量的不参与,内容可能每轮展开不同
+        const sig = `${text.length}:${text.slice(0, 100)}:${text.slice(-100)}`;
+        const id = entryId(e);
+        const before = WI_SIG.get(id);
+        WI_SIG.set(id, sig);
+        if (before === undefined) continue;
+        if (before === sig) {
+            const cur = WI_STATIC.get(id) || { name: e.comment || `#${e.uid}`, len: text.length, rounds: 0 };
+            cur.rounds += 1;
+            WI_STATIC.set(id, cur);
+        } else {
+            WI_STATIC.delete(id);
+        }
+    }
+}
+
+function staticWIHint() {
+    const out = [...WI_STATIC.entries()].filter(([, v]) => v.rounds >= 2).map(([, v]) => `${v.name}(${v.len}字,已${v.rounds}轮不变)`);
+    return out.length ? out.join('｜') : '无';
+}
+
 function moveVolatileExt() {
     const list = extVolatileSet() || [];
     BAIBAI_STAT.historyChanging = false;
@@ -209,6 +245,7 @@ globalThis.cacheFriendly_interceptor = async function (chat) {
         .map(([k, p]) => `${k.replace('baibai_book_', 'bbs_')}@${p.depth}:${String(p.value).length}`)
         .join(' ');
     STAT.ext = s.extToEnd ? moveVolatileExt() : 0;
+    try { trackStaticWI(); } catch (e) { console.warn('[Cache Friendly] trackStaticWI failed', e); }
     if (!s.vectorsToEnd) return;
     let moved = 0;
     for (const key of VECTOR_KEYS) {
@@ -491,6 +528,7 @@ async function buildReport() {
         `检测到在变、已挪走的插件注入：${(extVolatileSet() || []).join('、') || '无'}`,
         `柏宝书特判：历史摘要 ${s.baibaiHistory ? '变了就挪尾' : '保留顶部'}｜状态快照 / 向量召回 变了就挪尾｜历史摘要本轮在变：${BAIBAI_STAT.historyChanging ? '是' : '无/未检测'}`,
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
+        `建议挪到聊天前的大世界书（内容几轮不变却贴楼、每轮白付全价）：${staticWIHint()}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
         ...(CHECK.dbg && CHECK.dbg.at ? [
@@ -679,5 +717,5 @@ jQuery(() => {
     eventSource.on(event_types.WORLDINFO_ENTRIES_LOADED, onEntriesLoaded);
     eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
     eventSource.on(event_types.WORLD_INFO_ACTIVATED, onWorldInfoActivated);
-    eventSource.on(event_types.CHAT_CHANGED, () => { LAST.clear(); EXT_LAST.clear(); });
+    eventSource.on(event_types.CHAT_CHANGED, () => { LAST.clear(); EXT_LAST.clear(); WI_SIG.clear(); WI_STATIC.clear(); });
 });
