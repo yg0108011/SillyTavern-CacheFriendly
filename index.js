@@ -293,6 +293,24 @@ function runCheckup(chat) {
     const pct = Math.round(100 * same / total);
     const tail = now.length - k;   // 变化点后面还剩几条
     let where = '';
+    // 调试:把变化点现场和柏宝书槽位状态记下来,写进测试报告(1.7.1)
+    CHECK.dbg = {
+        at: k < now.length ? k + 1 : null,
+        n: now.length,
+        role: k < now.length ? String(now[k].role) : '',
+        headNow: k < now.length ? snippet(now[k].text, 0).slice(0, 40) : '',
+        headPrev: k < prev.length ? snippet(prev[k]?.text || '', 0).slice(0, 40) : '',
+        stateSlot: (() => { const p = extension_prompts['baibai_book_memory_state']; return p ? `位置${p.position}/深度${p.depth}/字数${String(p.value || '').length}` : '槽不存在'; })(),
+        histLen: String(extension_prompts[BAIBAI_HISTORY]?.value || '').length,
+        recallLen: String(extension_prompts['baibai_book_vector_recall']?.value || '').length,
+        stateIdx: (() => {
+            const head = String(extension_prompts['baibai_book_memory_state']?.value || '').slice(0, 60);
+            if (head.length < 8) return '无状态文本';
+            const out = [];
+            now.forEach((m, i) => { if (m.text.includes(head)) out.push(i + 1); });
+            return out.length ? out.join(',') : '任何条目里都没有';
+        })(),
+    };
     if (k < now.length) {
         CHECK.hitId = null; CHECK.extHit = null;
         const who = whoIsAt(now[k].text, pos) || (k < prev.length ? whoIsAt(prev[k].text, pos) : '');
@@ -372,6 +390,10 @@ async function buildReport() {
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
+        ...(CHECK.dbg && CHECK.dbg.at ? [
+            `体检细节：state槽=${CHECK.dbg.stateSlot}｜state文本出现在第 ${CHECK.dbg.stateIdx} 条｜历史摘要字数=${CHECK.dbg.histLen}｜召回字数=${CHECK.dbg.recallLen}`,
+            `变化点现场：第 ${CHECK.dbg.at}/${CHECK.dbg.n} 条 role=${CHECK.dbg.role}｜本轮开头「${CHECK.dbg.headNow}」｜上轮开头「${CHECK.dbg.headPrev}」`,
+        ] : []),
         ...(diagnose() ? [`诊断：${diagnose()}`] : []),
         '（请再附一张用量记录截图：缓存读取 / 写入，记得打码钥匙）',
     ];
