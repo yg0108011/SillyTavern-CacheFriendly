@@ -207,6 +207,83 @@ function staticWIHint() {
     return out.length ? out.join('｜') : '无';
 }
 
+// ── 1.7.12:上游校验 ────────────────────────────────────────────
+// 体检只能看到提示词事件里的数组,中转商拿到请求后改没改、走了哪个节点,这边都看不到。
+// 这里钩住发往 custom 接口的 fetch:记下每轮「实际发出去」的消息体和上游响应里的缓存用量,
+// 把「我们发的前缀没变」和「上游回 0 缓存」摆在一起,零缓存是谁的锅一目了然。
+const UP = { calls: 0, read: null, write: null, pct: null, changedAt: null, lastMsgs: null };
+
+function upstreamCompare(msgs) {
+    const cur = msgs.map(m => `${m.role}|${m.content ?? ''}`);
+    const prev = UP.lastMsgs;
+    UP.lastMsgs = cur;
+    if (!prev) { UP.pct = null; UP.changedAt = null; return; }
+    const total = cur.reduce((a, s) => a + s.length, 0) || 1;
+    let same = 0, k = 0;
+    for (; k < cur.length && k < prev.length; k++) {
+        if (cur[k] === prev[k]) { same += cur[k].length; continue; }
+        const a = prev[k], b = cur[k];
+        let pos = 0;
+        while (pos < a.length && pos < b.length && a[pos] === b[pos]) pos++;
+        same += pos;
+        break;
+    }
+    UP.pct = Math.round(100 * same / total);
+    UP.changedAt = k < cur.length ? k + 1 : null;
+}
+
+function readUsage(json) {
+    const u = json?.usage;
+    if (!u) return;
+    UP.read = u.prompt_cache_hit_tokens ?? u.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? UP.read;
+    UP.write = u.prompt_cache_write_tokens ?? u.prompt_tokens_details?.cache_creation_tokens ?? u.cache_creation_input_tokens ?? UP.write;
+}
+
+function hookUpstreamProbe() {
+    if (typeof globalThis.fetch !== 'function' || globalThis.fetch.__cfProbe) return;
+    const realFetch = globalThis.fetch;
+    const wrapped = async function (input, init) {
+        const res = await realFetch.apply(this, arguments);
+        try {
+            const url = String(typeof input === 'string' ? input : (input?.url || '')).split('?')[0];
+            if (!/chat\/completions/i.test(url)) return res;
+            const cfg = SillyTavern.getContext().chatCompletionSettings || {};
+            const host = String(cfg.custom_url || '').split('/')[2];
+            if (!host || !url.includes(host)) return res;
+            if (typeof init?.body === 'string') {
+                try {
+                    const msgs = JSON.parse(init.body)?.messages;
+                    if (Array.isArray(msgs) && msgs.length) { upstreamCompare(msgs); UP.calls++; }
+                } catch { /* 非JSON不管 */ }
+            }
+            // 流式(SSE)和非流式都能读到用量:先按整段JSON,不行就扫最后的 data: 行
+            res.clone().text().then((t) => {
+                try { readUsage(JSON.parse(t)); } catch {
+                    const lines = t.split('\n');
+                    for (let i = lines.length - 1; i >= 0; i--) {
+                        const line = lines[i];
+                        if (!line.startsWith('data:')) continue;
+                        const payload = line.slice(5).trim();
+                        if (!payload || payload === '[DONE]') continue;
+                        try { readUsage(JSON.parse(payload)); return; } catch { /* 继续往前找 */ }
+                    }
+                }
+            }).catch(() => { /* 观察失败不影响请求 */ });
+        } catch { /* 观察失败不影响请求 */ }
+        return res;
+    };
+    wrapped.__cfProbe = true;
+    globalThis.fetch = wrapped;
+}
+
+function upJudge() {
+    if (UP.calls === 0) return '还没捕获到发往本接口的请求';
+    if (UP.read == null) return '接口响应里没有缓存用量字段(中转没透传),看糖果铺后台吧';
+    if (UP.read > 0) return '上游给了缓存,命中正常';
+    if ((UP.pct ?? 0) >= 50) return '实发前缀一半以上没变,上游却 0 缓存 → 上游问题(节点轮换/中转改写),不是提示词的锅';
+    return '本轮实发内容本身有变(见断点),0 缓存是提示词变化所致';
+}
+
 function moveVolatileExt() {
     const list = extVolatileSet() || [];
     BAIBAI_STAT.historyChanging = false;
@@ -547,6 +624,7 @@ async function buildReport() {
         `柏宝书特判：历史摘要 ${s.baibaiHistory ? '变了就挪尾' : '保留顶部'}｜状态快照 / 向量召回 变了就挪尾｜历史摘要本轮在变：${BAIBAI_STAT.historyChanging ? '是' : '无/未检测'}`,
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `建议挪到聊天前的大世界书（内容几轮不变却贴楼、每轮白付全价）：${staticWIHint()}`,
+        `上游校验：已捕获实发请求 ${UP.calls} 次｜本轮实发前缀与上轮一致 ${UP.pct === null ? '首轮无对比' : UP.pct + '%' + (UP.changedAt ? `(从第${UP.changedAt}条变)` : '')}｜上游缓存 读取=${UP.read ?? '无字段'} 写入=${UP.write ?? '无字段'}｜判定：${upJudge()}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
         ...(CHECK.dbg && CHECK.dbg.at ? [
@@ -732,6 +810,7 @@ jQuery(() => {
     settings();
     addSettingsUi();
     STAT.readyAt = new Date().toLocaleTimeString();
+    hookUpstreamProbe();
     eventSource.on(event_types.WORLDINFO_ENTRIES_LOADED, onEntriesLoaded);
     eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
     eventSource.on(event_types.WORLD_INFO_ACTIVATED, onWorldInfoActivated);
