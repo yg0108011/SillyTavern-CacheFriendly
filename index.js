@@ -158,6 +158,7 @@ function extAtEnd(p) { return p.position === extension_prompt_types.IN_CHAT && N
 // 全价计费,纯浪费。连续几轮签名不变就认定为静态,提示挪到「聊天前(常驻)」。
 const WI_SIG = new Map();    // entryId -> 上一轮签名
 const WI_STATIC = new Map(); // entryId -> { name, len, rounds }
+const WI_SKIPPED = new Map(); // 1.7.13:entryId -> { len, why } 被宏等排除的大条目,报告里点名让人工判断
 const WI_MIN_LEN = 1500;
 
 function trackStaticWI() {
@@ -168,7 +169,7 @@ function trackStaticWI() {
         if (Number(e.position) !== AT_DEPTH) continue;
         const text = String(e.content || '');
         if (text.length < WI_MIN_LEN) continue;
-        if (hasMacro(text)) continue;   // 带变量的不参与,内容可能每轮展开不同
+        if (hasMacro(text)) { WI_SKIPPED.set(entryId(e), { len: text.length, why: '含宏' }); continue; }   // 带变量的不参与,内容可能每轮展开不同
         const sig = `${text.length}:${text.slice(0, 100)}:${text.slice(-100)}`;
         const id = entryId(e);
         const before = WI_SIG.get(id);
@@ -188,6 +189,7 @@ function trackStaticWI() {
         if (!/^customDepthWI/i.test(key)) continue;
         const text = String(extension_prompts[key]?.value || '');
         if (text.length < WI_MIN_LEN) continue;
+        if (hasMacro(text)) { WI_SKIPPED.set(key, { len: text.length, why: '含宏' }); continue; }
         const sig = `${text.length}:${text.slice(0, 100)}:${text.slice(-100)}`;
         const before = WI_SIG.get(key);
         WI_SIG.set(key, sig);
@@ -204,6 +206,8 @@ function trackStaticWI() {
 
 function staticWIHint() {
     const out = [...WI_STATIC.entries()].filter(([, v]) => v.rounds >= 2).map(([, v]) => `${v.name}(${v.len}字,已${v.rounds}轮不变)`);
+    // 1.7.13:被宏排除的大槽也列出来,让人工判断是不是其实每轮不变(内容不变就该挪去角色定义前)
+    for (const [name, v] of WI_SKIPPED) out.push(`${name}(${v.len}字,${v.why}自动判定跳过——请人工确认,每轮不变就挪「角色定义前」)`);
     return out.length ? out.join('｜') : '无';
 }
 
@@ -211,7 +215,11 @@ function staticWIHint() {
 // 体检只能看到提示词事件里的数组,中转商拿到请求后改没改、走了哪个节点,这边都看不到。
 // 这里钩住发往 custom 接口的 fetch:记下每轮「实际发出去」的消息体和上游响应里的缓存用量,
 // 把「我们发的前缀没变」和「上游回 0 缓存」摆在一起,零缓存是谁的锅一目了然。
-const UP = { calls: 0, read: null, write: null, pct: null, changedAt: null, lastMsgs: null };
+const UP = {
+    calls: 0, read: null, write: null, pct: null, changedAt: null, lastMsgs: null,
+    hooked: false, stillHooked: false, wrapErr: '', ref: null,
+    hosts: [], lastPath: '', seenPosts: [],
+};
 
 function upstreamCompare(msgs) {
     const cur = msgs.map(m => `${m.role}|${m.content ?? ''}`);
@@ -239,23 +247,67 @@ function readUsage(json) {
     if (UP.write == null) UP.write = u.prompt_cache_write_tokens ?? u.prompt_tokens_details?.cache_creation_tokens ?? u.cache_creation_input_tokens ?? null;
 }
 
+// 报告里不出现完整接口地址(会贴到群里),主机只留头尾,路径只留末段。
+function maskHost(h) {
+    if (!h) return '';
+    const dot = h.lastIndexOf('.');
+    return dot > 2 ? `${h.slice(0, 2)}***${h.slice(dot)}` : h.slice(0, 2) + '***';
+}
+function maskPath(p) {
+    if (!p) return '';
+    const seg = p.split('/').filter(Boolean);
+    const last = seg.slice(-1)[0] || '';
+    return seg.length > 1 ? `…/${last}` : `/${last}`;
+}
+
 function hookUpstreamProbe() {
-    if (typeof globalThis.fetch !== 'function' || globalThis.fetch.__cfProbe) return;
+    if (typeof globalThis.fetch !== 'function') { UP.wrapErr = 'globalThis.fetch 不是函数'; return; }
     const realFetch = globalThis.fetch;
     const wrapped = async function (input, init) {
+        // 先记请求侧(失败也要留痕),再放行,最后读响应侧
+        let url = '';
+        try {
+            url = String(typeof input === 'string' ? input : (input?.url || '')).split('?')[0];
+            const method = String((init && init.method) || (typeof input !== 'string' ? input?.method : '') || 'GET').toUpperCase();
+            if (method === 'POST' && url) {
+                const hostPath = `${url.split('/')[2] || ''}${url.split('/').slice(3).join('/')}`;
+                if (!UP.seenPosts.includes(hostPath) && UP.seenPosts.length < 8) UP.seenPosts.push(hostPath);
+            }
+            if (/chat\/completions/i.test(url)) {
+                // 不再设主机白名单:安卓宿主/中转可能改走别的 host,凡 chat/completions 一律抓
+                const host = url.split('/')[2] || '';
+                if (!UP.hosts.includes(host) && UP.hosts.length < 6) UP.hosts.push(host);
+                UP.lastPath = maskHost(host) + maskPath(url.replace(/^https?:\/\/[^/]+/, ''));
+                let body = init?.body;
+                if (typeof body !== 'string' && typeof input !== 'string') body = input?.body;   // fetch(Request) 时 body 在 Request 上
+                if (typeof body === 'string') {
+                    try {
+                        const msgs = JSON.parse(body)?.messages;
+                        if (Array.isArray(msgs) && msgs.length) { upstreamCompare(msgs); UP.calls++; UP.read = null; UP.write = null; }
+                    } catch { /* 非JSON不管 */ }
+                } else if (body && typeof body.getReader === 'function') {
+                    // body 是流:tee 出一份读,原流照发
+                    try {
+                        const [a, b] = body.tee();
+                        if (init) init.body = a;
+                        let chunks = '', done = false;
+                        while (!done) {
+                            const r = await b.getReader().read();
+                            done = r.done;
+                            if (r.value) chunks += new TextDecoder().decode(r.value);
+                        }
+                        try {
+                            const msgs = JSON.parse(chunks)?.messages;
+                            if (Array.isArray(msgs) && msgs.length) { upstreamCompare(msgs); UP.calls++; UP.read = null; UP.write = null; }
+                        } catch { /* 读不了就算了 */ }
+                    } catch { /* 观察失败不影响请求 */ }
+                }
+            }
+        } catch { /* 观察失败不影响请求 */ }
         const res = await realFetch.apply(this, arguments);
         try {
-            const url = String(typeof input === 'string' ? input : (input?.url || '')).split('?')[0];
-            if (!/chat\/completions/i.test(url)) return res;
-            const cfg = SillyTavern.getContext().chatCompletionSettings || {};
-            const host = String(cfg.custom_url || '').split('/')[2];
-            if (!host || !url.includes(host)) return res;
-            if (typeof init?.body === 'string') {
-                try {
-                    const msgs = JSON.parse(init.body)?.messages;
-                    if (Array.isArray(msgs) && msgs.length) { upstreamCompare(msgs); UP.calls++; UP.read = null; UP.write = null; }
-                } catch { /* 非JSON不管 */ }
-            }
+            const url2 = String(typeof input === 'string' ? input : (input?.url || '')).split('?')[0];
+            if (!/chat\/completions/i.test(url2)) return res;
             // 流式(SSE)和非流式都能读到用量:先按整段JSON,不行就扫最后的 data: 行
             res.clone().text().then((t) => {
                 try { readUsage(JSON.parse(t)); } catch {
@@ -273,6 +325,8 @@ function hookUpstreamProbe() {
         return res;
     };
     wrapped.__cfProbe = true;
+    UP.ref = wrapped;
+    UP.hooked = true;
     globalThis.fetch = wrapped;
 }
 
@@ -516,6 +570,7 @@ function runCheckup(chat) {
         structMap,
         hidden: hidden.length ? `剔除隐藏楼${hidden.length}条：raw第${hidden.map(h => h.i + 1).join(',')}条` : '无隐藏楼',
         stateSlot: (() => { const p = extension_prompts['baibai_book_memory_state']; return p ? `位置${p.position}/深度${p.depth}/字数${String(p.value || '').length}` : '槽不存在'; })(),
+        timeTagSlot: (() => { const p = extension_prompts['baibai_book_time_tag']; const v = String(p?.value || ''); return p ? `位置${p.position}/深度${p.depth}/字数${v.length}${v ? `/开头「${v.slice(0, 24).replace(/\s+/g, ' ')}」` : '/空'}` : '槽不存在'; })(),
         histLen: String(extension_prompts[BAIBAI_HISTORY]?.value || '').length,
         recallLen: String(extension_prompts['baibai_book_vector_recall']?.value || '').length,
         stateIdx: (() => {
@@ -588,8 +643,17 @@ function diagnose() {
     if (r.length >= 3) {
         const tails = r.map(x => x.n - x.at);
         const grow = r[r.length - 1].n - r[0].n;
-        if (Math.max(...tails) - Math.min(...tails) <= 2 && grow >= 2)
+        if (Math.max(...tails) - Math.min(...tails) <= 2 && grow >= 2) {
+            // 1.7.13:断点稳定在离结尾不远时,先看它是不是落在「尾部注入区」——
+            // 最新楼+回显/越狱锁+简报块等每轮必变的内容本来就是尾部的正常成员,
+            // 别急着怪隐藏楼。判断依据:断点之后有贴楼注入(system且is_system=0)或简报块。
+            const arr = CHECK.prev || [];
+            const seg = arr.slice(Math.max(0, (last.at || 1) - 1));
+            const isTailZone = seg.some(m => (m.role === 'system' && !m.isSys)) || seg.some(m => String(m.text || '').startsWith(BRIEF_HEAD));
+            if (isTailZone)
+                return '断点稳定落在尾部注入区（最新楼＋回显/越狱锁＋简报块等每轮必变的内容），属正常：前缀稳定就是缓存健康。想再压缩就看尾部还有没有每轮不变的静态大块（customDepthWI / 时间锚点提示词之类），把它挪去「角色定义前」并入前缀。';
             return `每轮都在离结尾约 ${tails[tails.length - 1]} 条的地方变：多半是记忆 / 摘要插件在每轮自动隐藏旧楼层。这个修不了，建议把它设成"攒够一批再隐藏"。`;
+        }
         if (Math.abs(grow) <= 1 && r.every(x => x.at <= x.lead + 2))
             return '聊天条数不再增加、每轮从聊天记录开头就变：上下文满了，酒馆每轮在砍最老的消息。把上下文长度（Context Size）调大就好。';
     }
@@ -624,11 +688,11 @@ async function buildReport() {
         `柏宝书特判：历史摘要 ${s.baibaiHistory ? '变了就挪尾' : '保留顶部'}｜状态快照 / 向量召回 变了就挪尾｜历史摘要本轮在变：${BAIBAI_STAT.historyChanging ? '是' : '无/未检测'}`,
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `建议挪到聊天前的大世界书（内容几轮不变却贴楼、每轮白付全价）：${staticWIHint()}`,
-        `上游校验：已捕获实发请求 ${UP.calls} 次｜本轮实发前缀与上轮一致 ${UP.pct === null ? '首轮无对比' : UP.pct + '%' + (UP.changedAt ? `(从第${UP.changedAt}条变)` : '')}｜上游缓存 读取=${UP.read ?? '无字段'} 写入=${UP.write ?? '无字段'}｜判定：${upJudge()}`,
+        `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${(oai.custom_url || '') ? (UP.hosts.some(h => h === String(oai.custom_url).split('/')[2]) ? '｜与custom_url一致' : '｜与custom_url不同!') : ''}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + maskPath(x.split('/').slice(1).join('/'))).join(' ') || '无'}｜本轮实发前缀与上轮一致 ${UP.pct === null ? '首轮无对比' : UP.pct + '%' + (UP.changedAt ? `(从第${UP.changedAt}条变)` : '')}｜上游缓存 读取=${UP.read ?? '无字段'} 写入=${UP.write ?? '无字段'}｜判定：${upJudge()}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
         ...(CHECK.dbg && CHECK.dbg.at ? [
-            `体检细节：state槽=${CHECK.dbg.stateSlot}｜state文本在 ${CHECK.dbg.stateIdx}｜历史摘要字数=${CHECK.dbg.histLen}｜召回字数=${CHECK.dbg.recallLen}｜<user_input>标记：${CHECK.dbg.uiTags}`,
+            `体检细节：state槽=${CHECK.dbg.stateSlot}｜time_tag槽=${CHECK.dbg.timeTagSlot}｜state文本在 ${CHECK.dbg.stateIdx}｜历史摘要字数=${CHECK.dbg.histLen}｜召回字数=${CHECK.dbg.recallLen}｜<user_input>标记：${CHECK.dbg.uiTags}`,
             `去包裹归一化：前缀 ${CHECK.dbg.pctN}%` + (CHECK.dbg.atN ? `，从第 ${CHECK.dbg.atN} 条开始变` : ''),
             `归一化断点现场：${CHECK.dbg.itemNowN}｜${CHECK.dbg.itemPrevN}｜本轮开头「${CHECK.dbg.headNowN}」｜上轮开头「${CHECK.dbg.headPrevN}」`,
             `变化点现场：${CHECK.dbg.itemNow}｜${CHECK.dbg.itemPrev}｜本轮开头「${CHECK.dbg.headNow}」｜上轮开头「${CHECK.dbg.headPrev}」`,
