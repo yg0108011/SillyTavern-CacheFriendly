@@ -19,6 +19,7 @@ const AT_DEPTH = 4;
 const ROLE_SYSTEM = 0;
 
 const VOLATILE = /\{\{\s*(getvar|getglobalvar|var|globalvar|setvar|addvar|incvar|decvar|random|roll|pick|time|date|weekday|isotime|isodate|datetimeformat|idle_duration|lastmessage|lastusermessage|lastcharmessage|lastmessageid|currentswipeid|input|outlet)\b/i;
+const BRIEF_HEAD = '〔记忆系统私密简报';
 
 function settings() {
     extension_settings[KEY] = Object.assign({}, DEFAULTS, extension_settings[KEY] || {});
@@ -174,8 +175,30 @@ function moveVolatileExt() {
     return moved;
 }
 
-globalThis.cacheFriendly_interceptor = async function () {
+globalThis.cacheFriendly_interceptor = async function (chat) {
     const s = settings();
+    // 1.7.4:拦截器收到的 chat 是酒馆过滤后的副本数组。柏宝书(或它的新版)把「记忆系统私密简报」
+    // 插在聊天中段、且内容每轮都变，会打碎它后面整段缓存。这里把简报块从原位挪到数组末尾：
+    // 只动这份副本(酒馆对这份数组做的过滤本来就产生了新数组),不碰真实聊天数据。
+    STAT.briefMoved = 0;
+    if (Array.isArray(chat)) {
+        const lastT = String(msgText(chat[chat.length - 1]) || '');
+        const stopAt = lastT.startsWith(BRIEF_HEAD) ? 1 : 0;
+        for (let i = chat.length - 1 - stopAt; i >= 0; i--) {
+            const t = String(msgText(chat[i]) || '');
+            if (t.startsWith(BRIEF_HEAD)) {
+                const [m] = chat.splice(i, 1);
+                chat.push(m);
+                STAT.briefMoved++;
+            }
+        }
+        if (STAT.briefMoved && s.log) console.log(`[Cache Friendly] moved ${STAT.briefMoved} 简报块 to the end`);
+    }
+    // 1.7.4 调试:记下拦截器运行时的注入槽深度(挪动之前的样子)
+    STAT.preSlots = Object.entries(extension_prompts)
+        .filter(([, p]) => p && p.position === extension_prompt_types.IN_CHAT && String(p.value || '').length > 8)
+        .map(([k, p]) => `${k.replace('baibai_book_', 'bbs_')}@${p.depth}:${String(p.value).length}`)
+        .join(' ');
     STAT.ext = s.extToEnd ? moveVolatileExt() : 0;
     if (!s.vectorsToEnd) return;
     let moved = 0;
@@ -197,7 +220,7 @@ globalThis.cacheFriendly_interceptor = async function () {
 // 掉下来时指出从哪儿开始变的，尽量认出是哪条世界书 / 角色卡哪一栏 / 向量召回。
 // 只在本地比，不发任何请求；只看文字，不看缓存标记。
 const CHECK = { chatId: null, prev: null, wiNow: [], wiPrev: [], history: [] };
-const STAT = { moved: 0, flattened: 0, vectors: 0, ext: 0 };   // 最近一轮挪了多少，给测试报告用
+const STAT = { moved: 0, flattened: 0, vectors: 0, ext: 0, briefMoved: 0, preSlots: '' };   // 最近一轮挪了多少，给测试报告用
 
 function msgText(m) {
     if (!m) return '';
@@ -327,6 +350,13 @@ function runCheckup(chat) {
             raw.forEach((m) => { if (m.text.includes('<user_input>')) out.push(`raw第${m.i + 1}条(role=${m.role},is_system=${m.isSys ? 1 : 0})`); });
             return out.length ? out.join('｜') : '无';
         })(),
+        firstLast: (() => {
+            const f = now.slice(0, 3).map(m => `${m.role}:${snippet(m.text, 0).slice(0, 16)}`).join('｜');
+            const l = now.slice(-3).map(m => `${m.role}:${snippet(m.text, 0).slice(0, 16)}`).join('｜');
+            return `头「${f}」尾「${l}」`;
+        })(),
+        sysIdx: (() => { const out = []; now.forEach((m, i) => { if (m.role === 'system') out.push(i + 1); }); return out.slice(0, 25).join(',') || '无'; })(),
+        preSlots: STAT.preSlots || '无',
     };
     if (k < now.length) {
         CHECK.hitId = null; CHECK.extHit = null;
@@ -401,7 +431,8 @@ async function buildReport() {
         `插件 ${ver} ｜ 酒馆 ${st}`,
         `接口来源：${src} ｜ 模型：${model}`,
         `开关：挪世界书 ${on(s.enabled)}｜带变量一律挪 ${on(s.strictMacro)}｜深度条目收尾 ${on(s.depthToEnd)}｜向量召回 ${on(s.vectorsToEnd)}｜插件注入 ${on(s.extToEnd)}｜自动Claude缓存 ${on(s.claudeCache)}｜1小时 ${on(s.cache1h)}｜柏宝书历史摘要挪尾 ${on(s.baibaiHistory)}`,
-        `最近一轮：挪了 ${STAT.moved} 条世界书，收尾 ${STAT.flattened} 条深度条目，向量召回 ${STAT.vectors ? '已挪' : '无/未挪'}，插件注入挪了 ${STAT.ext} 条`,
+        `最近一轮：挪了 ${STAT.moved} 条世界书，收尾 ${STAT.flattened} 条深度条目，向量召回 ${STAT.vectors ? '已挪' : '无/未挪'}，插件注入挪了 ${STAT.ext} 条，简报块挪尾 ${STAT.briefMoved} 条`,
+        `拦截器时注入槽：${STAT.preSlots || '无'}`,
         `检测到在变、已挪走的插件注入：${(extVolatileSet() || []).join('、') || '无'}`,
         `柏宝书特判：历史摘要 ${s.baibaiHistory ? '变了就挪尾' : '保留顶部'}｜状态快照 / 向量召回 变了就挪尾｜历史摘要本轮在变：${BAIBAI_STAT.historyChanging ? '是' : '无/未检测'}`,
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
@@ -410,6 +441,8 @@ async function buildReport() {
         ...(CHECK.dbg && CHECK.dbg.at ? [
             `体检细节：state槽=${CHECK.dbg.stateSlot}｜state文本在 ${CHECK.dbg.stateIdx}｜历史摘要字数=${CHECK.dbg.histLen}｜召回字数=${CHECK.dbg.recallLen}｜<user_input>标记：${CHECK.dbg.uiTags}`,
             `变化点现场：${CHECK.dbg.itemNow}｜${CHECK.dbg.itemPrev}｜本轮开头「${CHECK.dbg.headNow}」｜上轮开头「${CHECK.dbg.headPrev}」`,
+            `提示词头尾：${CHECK.dbg.firstLast}`,
+            `system消息位置：第 ${CHECK.dbg.sysIdx} 条`,
             `隐藏楼：${CHECK.dbg.hidden}`,
         ] : []),
         ...(diagnose() ? [`诊断：${diagnose()}`] : []),
