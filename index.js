@@ -220,7 +220,7 @@ globalThis.cacheFriendly_interceptor = async function (chat) {
 // 掉下来时指出从哪儿开始变的，尽量认出是哪条世界书 / 角色卡哪一栏 / 向量召回。
 // 只在本地比，不发任何请求；只看文字，不看缓存标记。
 const CHECK = { chatId: null, prev: null, wiNow: [], wiPrev: [], history: [] };
-const STAT = { moved: 0, flattened: 0, vectors: 0, ext: 0, briefMoved: 0, preSlots: '' };   // 最近一轮挪了多少，给测试报告用
+const STAT = { moved: 0, flattened: 0, vectors: 0, ext: 0, briefMoved: 0, briefTail: 0, preSlots: '' };   // 最近一轮挪了多少，给测试报告用
 
 function msgText(m) {
     if (!m) return '';
@@ -356,6 +356,11 @@ function runCheckup(chat) {
             return `头「${f}」尾「${l}」`;
         })(),
         sysIdx: (() => { const out = []; now.forEach((m, i) => { if (m.role === 'system') out.push(i + 1); }); return out.slice(0, 25).join(',') || '无'; })(),
+        briefPos: (() => {
+            const out = [];
+            now.forEach((m, i) => { const t = msgText(m) || ''; if (t.startsWith(BRIEF_HEAD)) out.push(`第${i + 1}条role=${m.role}开头「${t.slice(0, 20)}」`); });
+            return out.length ? out.join('｜') : '提示词里没有简报块';
+        })(),
         preSlots: STAT.preSlots || '无',
     };
     if (k < now.length) {
@@ -431,7 +436,7 @@ async function buildReport() {
         `插件 ${ver} ｜ 酒馆 ${st}`,
         `接口来源：${src} ｜ 模型：${model}`,
         `开关：挪世界书 ${on(s.enabled)}｜带变量一律挪 ${on(s.strictMacro)}｜深度条目收尾 ${on(s.depthToEnd)}｜向量召回 ${on(s.vectorsToEnd)}｜插件注入 ${on(s.extToEnd)}｜自动Claude缓存 ${on(s.claudeCache)}｜1小时 ${on(s.cache1h)}｜柏宝书历史摘要挪尾 ${on(s.baibaiHistory)}`,
-        `最近一轮：挪了 ${STAT.moved} 条世界书，收尾 ${STAT.flattened} 条深度条目，向量召回 ${STAT.vectors ? '已挪' : '无/未挪'}，插件注入挪了 ${STAT.ext} 条，简报块挪尾 ${STAT.briefMoved} 条`,
+        `最近一轮：挪了 ${STAT.moved} 条世界书，收尾 ${STAT.flattened} 条深度条目，向量召回 ${STAT.vectors ? '已挪' : '无/未挪'}，插件注入挪了 ${STAT.ext} 条，简报块挪尾 ${STAT.briefMoved} 条，最终提示词重排 ${STAT.briefTail} 条`,
         `拦截器时注入槽：${STAT.preSlots || '无'}`,
         `检测到在变、已挪走的插件注入：${(extVolatileSet() || []).join('、') || '无'}`,
         `柏宝书特判：历史摘要 ${s.baibaiHistory ? '变了就挪尾' : '保留顶部'}｜状态快照 / 向量召回 变了就挪尾｜历史摘要本轮在变：${BAIBAI_STAT.historyChanging ? '是' : '无/未检测'}`,
@@ -443,6 +448,7 @@ async function buildReport() {
             `变化点现场：${CHECK.dbg.itemNow}｜${CHECK.dbg.itemPrev}｜本轮开头「${CHECK.dbg.headNow}」｜上轮开头「${CHECK.dbg.headPrev}」`,
             `提示词头尾：${CHECK.dbg.firstLast}`,
             `system消息位置：第 ${CHECK.dbg.sysIdx} 条`,
+            `简报块最终位置：${CHECK.dbg.briefPos}`,
             `隐藏楼：${CHECK.dbg.hidden}`,
         ] : []),
         ...(diagnose() ? [`诊断：${diagnose()}`] : []),
@@ -490,6 +496,24 @@ function markCache(message, ttl) {
 function onPromptReady(data) {
     const s = settings();
     if (!data || data.dryRun || !Array.isArray(data.chat)) return;
+    // 1.7.5:柏宝书状态快照是 IN_CHAT 深度 1/2 的槽,1.20.1 的注入管线不把它放聊天末尾,
+    // 改槽深度拦不住(它每轮 refreshInjection 还会写回)。这里在最终提示词数组上原地重排:
+    // 把以「记忆系统私密简报」开头的消息从原位 splice 到数组末尾。只重排数组元素顺序,
+    // 不换数组引用、不改任何一条的内容 —— 酒馆若发送同一引用,重排便生效。
+    STAT.briefTail = 0;
+    if (Array.isArray(data.chat) && data.chat.length > 1) {
+        const last = msgText(data.chat[data.chat.length - 1]) || '';
+        const stopAt = last.startsWith(BRIEF_HEAD) ? 1 : 0;
+        for (let i = data.chat.length - 1 - stopAt; i >= 0; i--) {
+            const t = msgText(data.chat[i]) || '';
+            if (t.startsWith(BRIEF_HEAD)) {
+                const [m] = data.chat.splice(i, 1);
+                data.chat.push(m);
+                STAT.briefTail++;
+            }
+        }
+        if (STAT.briefTail && s.log) console.log(`[Cache Friendly] 重排:${STAT.briefTail} 条简报块挪到提示词末尾`);
+    }
     try { runCheckup(data.chat); } catch (e) { console.warn('[Cache Friendly] checkup failed', e); }
     if (!s.claudeCache) return;
     const ctx = SillyTavern.getContext();
