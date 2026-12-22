@@ -276,7 +276,10 @@ function runCheckup(chat) {
     if (!s.checkup) return;
     const ctx = SillyTavern.getContext();
     const chatId = ctx.getCurrentChatId?.() ?? null;
-    const now = chat.map(m => ({ role: m.role, text: msgText(m) }));
+    // 1.7.3:与酒馆 coreChat 同口径——隐藏楼(is_system)不发给模型,体检只比「真正会发出去的」消息。
+    const raw = chat.map((m, i) => ({ i, role: m.role, isSys: !!m.is_system, extra: m.extra || {}, text: msgText(m) }));
+    const hidden = raw.filter(m => m.isSys && !Array.isArray(m.extra?.tool_invocations));
+    const now = raw.filter(m => !m.isSys || Array.isArray(m.extra?.tool_invocations));
     const prev = (CHECK.chatId === chatId) ? CHECK.prev : null;
     CHECK.chatId = chatId; CHECK.prev = now;
     if (!prev) { CHECK.history = []; showCheckup('等下一轮再比（第一轮没东西可比）', null); return; }
@@ -291,15 +294,24 @@ function runCheckup(chat) {
         break;
     }
     const pct = Math.round(100 * same / total);
-    const tail = now.length - k;   // 变化点后面还剩几条
+    const tail = now.length - k;   // 变化点后面还剩几条(按实际发出去的口径)
     let where = '';
-    // 调试:把变化点现场和柏宝书槽位状态记下来,写进测试报告(1.7.1)
+    // 调试:把变化点现场和柏宝书槽位状态记下来,写进测试报告(1.7.3)
+    const dbgItem = (list, kk) => {
+        const m = list && list[kk];
+        if (!m) return '';
+        const ex = m.extra || {};
+        const tag = ex.bbs_hidden ? '柏宝书隐藏标记' : (ex.type ? `type=${ex.type}` : '普通消息');
+        return `raw第${m.i + 1}条 role=${m.role} is_system=${m.isSys ? 1 : 0} ${tag}`;
+    };
     CHECK.dbg = {
         at: k < now.length ? k + 1 : null,
         n: now.length,
-        role: k < now.length ? String(now[k].role) : '',
-        headNow: k < now.length ? snippet(now[k].text, 0).slice(0, 40) : '',
-        headPrev: k < prev.length ? snippet(prev[k]?.text || '', 0).slice(0, 40) : '',
+        itemNow: dbgItem(now, k),
+        itemPrev: dbgItem(prev, k),
+        headNow: k < now.length ? snippet(now[k].text, 0).slice(0, 50) : '',
+        headPrev: k < prev.length ? snippet(prev[k]?.text || '', 0).slice(0, 50) : '',
+        hidden: hidden.length ? `剔除隐藏楼${hidden.length}条：raw第${hidden.map(h => h.i + 1).join(',')}条` : '无隐藏楼',
         stateSlot: (() => { const p = extension_prompts['baibai_book_memory_state']; return p ? `位置${p.position}/深度${p.depth}/字数${String(p.value || '').length}` : '槽不存在'; })(),
         histLen: String(extension_prompts[BAIBAI_HISTORY]?.value || '').length,
         recallLen: String(extension_prompts['baibai_book_vector_recall']?.value || '').length,
@@ -307,8 +319,13 @@ function runCheckup(chat) {
             const head = String(extension_prompts['baibai_book_memory_state']?.value || '').slice(0, 60);
             if (head.length < 8) return '无状态文本';
             const out = [];
-            now.forEach((m, i) => { if (m.text.includes(head)) out.push(i + 1); });
-            return out.length ? out.join(',') : '任何条目里都没有';
+            raw.forEach((m) => { if (m.text.includes(head)) out.push(`raw第${m.i + 1}条(role=${m.role},is_system=${m.isSys ? 1 : 0},${m.extra?.bbs_hidden ? 'bbs隐藏' : (m.extra?.type || '无type')},开头「${snippet(m.text, 0).slice(0, 25)}」)`); });
+            return out.length ? out.join('｜') : '任何条目里都没有';
+        })(),
+        uiTags: (() => {
+            const out = [];
+            raw.forEach((m) => { if (m.text.includes('<user_input>')) out.push(`raw第${m.i + 1}条(role=${m.role},is_system=${m.isSys ? 1 : 0})`); });
+            return out.length ? out.join('｜') : '无';
         })(),
     };
     if (k < now.length) {
@@ -391,8 +408,9 @@ async function buildReport() {
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
         ...(CHECK.dbg && CHECK.dbg.at ? [
-            `体检细节：state槽=${CHECK.dbg.stateSlot}｜state文本出现在第 ${CHECK.dbg.stateIdx} 条｜历史摘要字数=${CHECK.dbg.histLen}｜召回字数=${CHECK.dbg.recallLen}`,
-            `变化点现场：第 ${CHECK.dbg.at}/${CHECK.dbg.n} 条 role=${CHECK.dbg.role}｜本轮开头「${CHECK.dbg.headNow}」｜上轮开头「${CHECK.dbg.headPrev}」`,
+            `体检细节：state槽=${CHECK.dbg.stateSlot}｜state文本在 ${CHECK.dbg.stateIdx}｜历史摘要字数=${CHECK.dbg.histLen}｜召回字数=${CHECK.dbg.recallLen}｜<user_input>标记：${CHECK.dbg.uiTags}`,
+            `变化点现场：${CHECK.dbg.itemNow}｜${CHECK.dbg.itemPrev}｜本轮开头「${CHECK.dbg.headNow}」｜上轮开头「${CHECK.dbg.headPrev}」`,
+            `隐藏楼：${CHECK.dbg.hidden}`,
         ] : []),
         ...(diagnose() ? [`诊断：${diagnose()}`] : []),
         '（请再附一张用量记录截图：缓存读取 / 写入，记得打码钥匙）',
