@@ -11,7 +11,7 @@ import { eventSource, event_types, saveSettingsDebounced, extension_prompts, ext
 import { extension_settings } from '../../../extensions.js';
 
 const KEY = 'cacheFriendly';
-const DEFAULTS = { enabled: true, strictMacro: false, depthToEnd: true, vectorsToEnd: true, extToEnd: true, claudeCache: true, cache1h: false, checkup: true, checkupToast: true, log: false };
+const DEFAULTS = { enabled: true, strictMacro: false, depthToEnd: true, vectorsToEnd: true, extToEnd: true, claudeCache: true, cache1h: false, checkup: true, checkupToast: true, log: false, baibaiHistory: true };
 
 // world_info_position: before 0, after 1, ANTop 2, ANBottom 3, atDepth 4, EMTop 5, EMBottom 6, outlet 7
 const STATIC_POSITIONS = [0, 1, 5, 6];
@@ -110,6 +110,25 @@ const VECTOR_KEYS = ['3_vectors', '4_vectors_data_bank'];
 const EXT_SKIP = /^(customDepthWI|customWIOutlet|QUIET_PROMPT|__STORY_STRING__)/;
 const EXT_LAST = new Map();   // key -> 上一轮内容（只在内存里）
 
+// ── 柏宝书记忆系统特判（1.7.0）────────────────────────────────
+// 柏宝书每轮生成完都会 refreshInjection()，把四个槽重新 setExtensionPrompt：
+//   history  D9999 贴聊天顶部，一旦有隐藏楼就每轮新增摘要 → 每轮变，它一变后面整段缓存全废
+//   state    D1/D2 贴最新 AI 楼附近，时间/地点/计划/NPC/物品/变量快照 → 每轮变
+//   timetag  D0 固定提示词，内容不变
+//   recall   默认 D0，命中时每轮召回不同片段 → 每轮变
+// 三个内容块共用「记忆系统私密简报」开头，只能靠块内子标题区分（柏宝书 src/memory/inject.ts、
+// prompts.ts、vector/recall.ts 1.3.x），体检认错 key 会误导用户，所以这里特判。
+// 历史摘要默认也挪到末尾（设置里可关）：它待在顶部时每轮变会把整段聊天记录的缓存全部打碎，
+// 挪尾只牺牲一点时间线语序，换回接近 100% 的前缀命中。
+const BAIBAI_HISTORY = 'baibai_book_memory_history';
+const BAIBAI_BLOCKS = [
+    { key: BAIBAI_HISTORY, tag: '[历史剧情摘要]', label: '柏宝书·历史摘要' },
+    { key: 'baibai_book_memory_state', tag: '[当前状态]', label: '柏宝书·状态快照' },
+    { key: 'baibai_book_vector_recall', tag: '[相关回忆]', label: '柏宝书·向量召回' },
+];
+const BAIBAI_KEYS = new Set(['baibai_book_memory', BAIBAI_HISTORY, 'baibai_book_memory_state', 'baibai_book_vector_recall', 'baibai_book_time_tag']);
+const BAIBAI_STAT = { historyChanging: false };
+
 function extVolatileSet() {
     const meta = SillyTavern.getContext().chatMetadata;
     if (!meta) return null;
@@ -130,6 +149,7 @@ function extAtEnd(p) { return p.position === extension_prompt_types.IN_CHAT && N
 
 function moveVolatileExt() {
     const list = extVolatileSet() || [];
+    BAIBAI_STAT.historyChanging = false;
     let moved = 0;
     for (const key of Object.keys(extension_prompts)) {
         if (EXT_SKIP.test(key) || VECTOR_KEYS.includes(key)) continue;
@@ -145,7 +165,11 @@ function moveVolatileExt() {
             continue;
         }
         if (extAtEnd(p)) continue;
-        if (before !== undefined && before !== val) markExtVolatile(key, '这轮内容跟上轮不一样');
+        if (before !== undefined && before !== val) {
+            // 柏宝书历史摘要关闭挪尾时：不挪也不进「已挪走」名单，只在体检里单独提示
+            if (key === BAIBAI_HISTORY && !settings().baibaiHistory) { BAIBAI_STAT.historyChanging = true; continue; }
+            markExtVolatile(key, '这轮内容跟上轮不一样');
+        }
     }
     return moved;
 }
@@ -213,8 +237,23 @@ function whoIsAt(text, pos) {
         if (parts.some(covers)) { CHECK.hitId = id; return `世界书「${info.name}」`; }
     }
     for (const key of VECTOR_KEYS) if (covers(String(extension_prompts[key]?.value || ''))) return '向量召回';
+    // 柏宝书的历史摘要/状态快照/向量召回共用「私密简报」开头，按 key 顺序认会把历史摘要误报成状态快照；
+    // 先用块内子标题（[历史剧情摘要]/[当前状态]/[相关回忆]）精确定位
+    for (const b of BAIBAI_BLOCKS) {
+        const raw = String(extension_prompts[b.key]?.value || '');
+        if (!raw || raw.length < 8) continue;
+        const head = raw.slice(0, 60);
+        let i = text.indexOf(head);
+        while (i >= 0) {
+            if (pos >= i - 2 && pos <= i + raw.length + 2) {
+                const tagAt = text.indexOf(b.tag, i);
+                if (tagAt > i && tagAt < i + raw.length) { CHECK.extHit = b.key; return `插件注入「${b.label}」`; }
+            }
+            i = text.indexOf(head, i + 1);
+        }
+    }
     for (const key of Object.keys(extension_prompts)) {
-        if (EXT_SKIP.test(key) || VECTOR_KEYS.includes(key)) continue;
+        if (EXT_SKIP.test(key) || VECTOR_KEYS.includes(key) || BAIBAI_KEYS.has(key)) continue;
         const raw = String(extension_prompts[key]?.value || '');
         const parts = [raw, ...raw.split(/\{\{[\s\S]*?\}\}/).map(x => x.trim()).filter(x => x.length >= 12)];
         if (parts.some(covers)) { CHECK.extHit = key; return `插件注入「${key}」`; }
@@ -259,7 +298,16 @@ function runCheckup(chat) {
         const who = whoIsAt(now[k].text, pos) || (k < prev.length ? whoIsAt(prev[k].text, pos) : '');
         CHECK.lastWho = who;
         if (CHECK.hitId && tail > 3 && markVolatile(CHECK.hitId, '体检发现它在变')) where = '（已记下，下一轮起挪到末尾）';
-        if (CHECK.extHit && tail > 3 && settings().extToEnd && markExtVolatile(CHECK.extHit, '体检发现它在变')) where = '（已记下，下一轮起挪到末尾）';
+        if (CHECK.extHit && tail > 3 && settings().extToEnd) {
+            const alreadyMoved = (extVolatileSet() || []).includes(CHECK.extHit);
+            if (CHECK.extHit === BAIBAI_HISTORY && !settings().baibaiHistory) {
+                where = '（柏宝书历史摘要每轮在变，会打碎它后面整段缓存；它必须待在顶部，建议把「保留最近AI消息数」调到≥整局楼层，或在本插件勾选「柏宝书历史摘要也挪到末尾」）';
+            } else if (markExtVolatile(CHECK.extHit, '体检发现它在变')) {
+                where = '（已记下，下一轮起挪到末尾）';
+            } else if (alreadyMoved) {
+                where = '（上一轮已挪到末尾，但本轮被柏宝书写回了原位；它每次刷新注入都会重置深度，本插件下轮会再挪）';
+            }
+        }
         where = `从第 ${k + 1} 条（共 ${now.length} 条）开始变` + (who ? `，是 ${who}` : '') + `：「${snippet(now[k].text, pos)}」` + where;
     }
     const ok = pct >= 70 || tail <= 3;   // 只在最后两三条变 = 正常的新对话
@@ -317,9 +365,10 @@ async function buildReport() {
         '【Cache Friendly 测试报告】',
         `插件 ${ver} ｜ 酒馆 ${st}`,
         `接口来源：${src} ｜ 模型：${model}`,
-        `开关：挪世界书 ${on(s.enabled)}｜带变量一律挪 ${on(s.strictMacro)}｜深度条目收尾 ${on(s.depthToEnd)}｜向量召回 ${on(s.vectorsToEnd)}｜插件注入 ${on(s.extToEnd)}｜自动Claude缓存 ${on(s.claudeCache)}｜1小时 ${on(s.cache1h)}`,
+        `开关：挪世界书 ${on(s.enabled)}｜带变量一律挪 ${on(s.strictMacro)}｜深度条目收尾 ${on(s.depthToEnd)}｜向量召回 ${on(s.vectorsToEnd)}｜插件注入 ${on(s.extToEnd)}｜自动Claude缓存 ${on(s.claudeCache)}｜1小时 ${on(s.cache1h)}｜柏宝书历史摘要挪尾 ${on(s.baibaiHistory)}`,
         `最近一轮：挪了 ${STAT.moved} 条世界书，收尾 ${STAT.flattened} 条深度条目，向量召回 ${STAT.vectors ? '已挪' : '无/未挪'}，插件注入挪了 ${STAT.ext} 条`,
         `检测到在变、已挪走的插件注入：${(extVolatileSet() || []).join('、') || '无'}`,
+        `柏宝书特判：历史摘要 ${s.baibaiHistory ? '变了就挪尾' : '保留顶部'}｜状态快照 / 向量召回 变了就挪尾｜历史摘要本轮在变：${BAIBAI_STAT.historyChanging ? '是' : '无/未检测'}`,
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
@@ -416,6 +465,8 @@ function addSettingsUi() {
           <small>聊天记录向量化、资料库每轮捞出来的片段不一样，挪到最后就不打碎前面的缓存。</small>
           <label class="checkbox_label"><input id="cf_ext" type="checkbox"> 其他插件的注入：变了就挪到末尾</label>
           <small>数据库 / 表格、总结、小白X、/inject 等插件塞进来的内容，检测到前后两轮真的变了，就从下一轮起挪到聊天末尾。不变的不动。</small>
+          <label class="checkbox_label"><input id="cf_baibai_history" type="checkbox"> 柏宝书历史摘要：变了也挪到末尾</label>
+          <small>柏宝书的记忆系统每轮把新增摘要塞在聊天顶部（D9999），它一变，后面整段聊天记录的缓存全部作废。挪到末尾能保住前缀缓存，代价只是旧剧情摘要排在最新对话之后（内容不变，仅语序变化）。柏宝书的状态快照、向量召回始终会挪。</small>
           <label class="checkbox_label"><input id="cf_claude" type="checkbox"> 自定义接口用 Claude 时自动开缓存</label>
           <small>"自定义（OpenAI 兼容）"连 Claude 模型时，自动打缓存标记（system + 聊天记录滚动缓存）。接口要认这个标记才生效；用"Claude"接口的请改 config.yaml。</small>
           <label class="checkbox_label"><input id="cf_1h" type="checkbox"> 用 1 小时缓存</label>
@@ -437,6 +488,7 @@ function addSettingsUi() {
     $('#cf_depth').prop('checked', s.depthToEnd).on('input', function () { settings().depthToEnd = !!$(this).prop('checked'); saveSettingsDebounced(); });
     $('#cf_vec').prop('checked', s.vectorsToEnd).on('input', function () { settings().vectorsToEnd = !!$(this).prop('checked'); saveSettingsDebounced(); });
     $('#cf_ext').prop('checked', s.extToEnd).on('input', function () { settings().extToEnd = !!$(this).prop('checked'); saveSettingsDebounced(); });
+    $('#cf_baibai_history').prop('checked', s.baibaiHistory).on('input', function () { settings().baibaiHistory = !!$(this).prop('checked'); saveSettingsDebounced(); });
     $('#cf_claude').prop('checked', s.claudeCache).on('input', function () { settings().claudeCache = !!$(this).prop('checked'); saveSettingsDebounced(); });
     $('#cf_1h').prop('checked', s.cache1h).on('input', function () { settings().cache1h = !!$(this).prop('checked'); saveSettingsDebounced(); });
     $('#cf_check').prop('checked', s.checkup).on('input', function () { settings().checkup = !!$(this).prop('checked'); saveSettingsDebounced(); });
