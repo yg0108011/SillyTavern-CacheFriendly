@@ -350,6 +350,22 @@ function runCheckup(chat) {
         const tag = ex.bbs_hidden ? '柏宝书隐藏标记' : (ex.type ? `type=${ex.type}` : '普通消息');
         return `raw第${m.i + 1}条 role=${m.role} is_system=${m.isSys ? 1 : 0} ${tag}`;
     };
+    // 1.7.9:归一化断点现场(把包裹压掉后,真正变的那条长什么样)
+    const dbgItemN = (list, kk) => {
+        const m = list && list[kk];
+        if (!m) return '';
+        const ex = m.extra || {};
+        const tag = ex.bbs_hidden ? '柏宝书隐藏标记' : (ex.type ? `type=${ex.type}` : '普通消息');
+        return `raw第${m.i + 1}条 role=${m.role} is_system=${m.isSys ? 1 : 0} ${tag}`;
+    };
+    // 1.7.9:断点周边结构地图——把中间这段提示词长什么样直接拍下来,不用再猜
+    const structMap = (() => {
+        const lo = Math.max(0, k - 3), hi = Math.min(now.length - 1, k + 8);
+        const one = (m) => `${m.i + 1}${m.role[0]}${m.text.length}:${snippet(m.text, 0).slice(0, 8)}`;
+        const out = [];
+        for (let x = lo; x <= hi; x++) out.push(one(now[x]));
+        return out.join('｜');
+    })();
     CHECK.dbg = {
         at: k < now.length ? k + 1 : null,
         n: now.length,
@@ -361,6 +377,11 @@ function runCheckup(chat) {
         headPrev: k < prev.length ? snippet(prev[k]?.text || '', 0).slice(0, 50) : '',
         headNowLong: k < now.length ? String(now[k].text || '').slice(0, 150).replace(/\s+/g, ' ') : '',
         headPrevLong: k < prev.length ? String(prev[k]?.text || '').slice(0, 150).replace(/\s+/g, ' ') : '',
+        itemNowN: dbgItemN(now, kN),
+        itemPrevN: dbgItemN(prev, kN),
+        headNowN: kN < now.length ? String(now[kN].text || '').slice(0, 100).replace(/\s+/g, ' ') : '',
+        headPrevN: kN < prev.length ? String(prev[kN]?.text || '').slice(0, 100).replace(/\s+/g, ' ') : '',
+        structMap,
         hidden: hidden.length ? `剔除隐藏楼${hidden.length}条：raw第${hidden.map(h => h.i + 1).join(',')}条` : '无隐藏楼',
         stateSlot: (() => { const p = extension_prompts['baibai_book_memory_state']; return p ? `位置${p.position}/深度${p.depth}/字数${String(p.value || '').length}` : '槽不存在'; })(),
         histLen: String(extension_prompts[BAIBAI_HISTORY]?.value || '').length,
@@ -466,7 +487,7 @@ async function buildReport() {
         `最近一轮：挪了 ${STAT.moved} 条世界书，收尾 ${STAT.flattened} 条深度条目，向量召回 ${STAT.vectors ? '已挪' : '无/未挪'}，插件注入挪了 ${STAT.ext} 条，简报块挪尾 ${STAT.briefMoved} 条，最终提示词重排 ${STAT.briefTail} 条`,
         `拦截器时注入槽：${STAT.preSlots || '无'}`,
         `拦截器轨迹（本次会话）：${STAT.trace.length ? STAT.trace.join('｜') : '无'}`,
-        `事件自检：模块启动=${STAT.bootAt}｜就绪=${STAT.readyAt || '未'}｜世界书加载事件 ${STAT.wiEvents} 次｜世界书激活 ${STAT.actEvents} 次｜提示词事件 ${STAT.promptEvents} 次（副API ${STAT.subEvents || 0} 次已跳过）｜拦截器函数 ${typeof globalThis.cacheFriendly_interceptor === 'function' ? '在' : '丢'}｜拦截器调用 ${STAT.runs} 次｜缓存体检开关 ${on(settings().checkup)}`,
+        `事件自检：模块启动=${STAT.bootAt}｜就绪=${STAT.readyAt || '未'}｜世界书加载事件 ${STAT.wiEvents} 次｜世界书激活 ${STAT.actEvents} 次｜提示词事件 ${STAT.promptEvents} 次（dryRun ${STAT.dryEvents || 0}｜副API ${STAT.subEvents || 0}｜有效 ${STAT.promptEvents - (STAT.dryEvents || 0) - (STAT.subEvents || 0)}）｜有效事件长度：${(STAT.lenTrace || []).join(',')}｜拦截器函数 ${typeof globalThis.cacheFriendly_interceptor === 'function' ? '在' : '丢'}｜拦截器调用 ${STAT.runs} 次｜缓存体检开关 ${on(settings().checkup)}`,
         `检测到在变、已挪走的插件注入：${(extVolatileSet() || []).join('、') || '无'}`,
         `柏宝书特判：历史摘要 ${s.baibaiHistory ? '变了就挪尾' : '保留顶部'}｜状态快照 / 向量召回 变了就挪尾｜历史摘要本轮在变：${BAIBAI_STAT.historyChanging ? '是' : '无/未检测'}`,
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
@@ -475,8 +496,10 @@ async function buildReport() {
         ...(CHECK.dbg && CHECK.dbg.at ? [
             `体检细节：state槽=${CHECK.dbg.stateSlot}｜state文本在 ${CHECK.dbg.stateIdx}｜历史摘要字数=${CHECK.dbg.histLen}｜召回字数=${CHECK.dbg.recallLen}｜<user_input>标记：${CHECK.dbg.uiTags}`,
             `去包裹归一化：前缀 ${CHECK.dbg.pctN}%` + (CHECK.dbg.atN ? `，从第 ${CHECK.dbg.atN} 条开始变` : ''),
+            `归一化断点现场：${CHECK.dbg.itemNowN}｜${CHECK.dbg.itemPrevN}｜本轮开头「${CHECK.dbg.headNowN}」｜上轮开头「${CHECK.dbg.headPrevN}」`,
             `变化点现场：${CHECK.dbg.itemNow}｜${CHECK.dbg.itemPrev}｜本轮开头「${CHECK.dbg.headNow}」｜上轮开头「${CHECK.dbg.headPrev}」`,
             `变化点长开头：本轮「${CHECK.dbg.headNowLong}」｜上轮「${CHECK.dbg.headPrevLong}」`,
+            `断点结构地图：${CHECK.dbg.structMap}`,
             `提示词头尾：${CHECK.dbg.firstLast}`,
             `system消息位置：第 ${CHECK.dbg.sysIdx} 条`,
             `简报块最终位置：${CHECK.dbg.briefPos}`,
@@ -544,7 +567,11 @@ function isSubApiChat(chat) {
 function onPromptReady(data) {
     const s = settings();
     STAT.promptEvents = (STAT.promptEvents || 0) + 1;
-    if (!data || data.dryRun || !Array.isArray(data.chat)) return;
+    if (!data || data.dryRun) { STAT.dryEvents = (STAT.dryEvents || 0) + 1; return; }
+    if (!Array.isArray(data.chat)) return;
+    // 1.7.9:记录每个有效事件的提示词长度,一眼看出事件是主提示词还是别的东西
+    (STAT.lenTrace || (STAT.lenTrace = [])).push(data.chat.length);
+    if (STAT.lenTrace.length > 12) STAT.lenTrace.shift();
     // 副API请求:不重排(会把简报挪到 CoT 锁后面、干扰柏宝书)、不体检(避免主/副交叉比较)
     if (isSubApiChat(data.chat)) { STAT.subEvents = (STAT.subEvents || 0) + 1; return; }
     // 1.7.5:柏宝书状态快照是 IN_CHAT 深度 1/2 的槽,1.20.1 的注入管线不把它放聊天末尾,
