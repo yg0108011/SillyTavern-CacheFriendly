@@ -235,8 +235,8 @@ function upstreamCompare(msgs) {
 function readUsage(json) {
     const u = json?.usage;
     if (!u) return;
-    UP.read = u.prompt_cache_hit_tokens ?? u.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? UP.read;
-    UP.write = u.prompt_cache_write_tokens ?? u.prompt_tokens_details?.cache_creation_tokens ?? u.cache_creation_input_tokens ?? UP.write;
+    if (UP.read == null) UP.read = u.prompt_cache_hit_tokens ?? u.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? null;
+    if (UP.write == null) UP.write = u.prompt_cache_write_tokens ?? u.prompt_tokens_details?.cache_creation_tokens ?? u.cache_creation_input_tokens ?? null;
 }
 
 function hookUpstreamProbe() {
@@ -253,7 +253,7 @@ function hookUpstreamProbe() {
             if (typeof init?.body === 'string') {
                 try {
                     const msgs = JSON.parse(init.body)?.messages;
-                    if (Array.isArray(msgs) && msgs.length) { upstreamCompare(msgs); UP.calls++; }
+                    if (Array.isArray(msgs) && msgs.length) { upstreamCompare(msgs); UP.calls++; UP.read = null; UP.write = null; }
                 } catch { /* 非JSON不管 */ }
             }
             // 流式(SSE)和非流式都能读到用量:先按整段JSON,不行就扫最后的 data: 行
