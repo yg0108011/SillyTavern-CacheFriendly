@@ -133,15 +133,19 @@ const BAIBAI_STAT = { historyChanging: false };
 
 function extVolatileSet() {
     const meta = SillyTavern.getContext().chatMetadata;
-    if (!meta) return null;
+    if (!meta) return EXT_VOLATILE_FALLBACK;   // 副API等阶段元数据未挂载时用兜底名单
     if (!Array.isArray(meta.cacheFriendlyVolatileExt)) meta.cacheFriendlyVolatileExt = [];
     return meta.cacheFriendlyVolatileExt;
 }
+const EXT_VOLATILE_FALLBACK = [];
 
 function markExtVolatile(key, why) {
     const list = extVolatileSet();
     if (!list || list.includes(key)) return false;
     list.push(key);
+    // 元数据已挂载时同步写进聊天元数据(兜底名单里的标记不丢)
+    const meta = SillyTavern.getContext().chatMetadata;
+    if (meta && Array.isArray(meta.cacheFriendlyVolatileExt) && !meta.cacheFriendlyVolatileExt.includes(key)) meta.cacheFriendlyVolatileExt.push(key);
     SillyTavern.getContext().saveMetadataDebounced?.();
     if (settings().log) console.log(`[Cache Friendly] 插件注入「${key}」${why}，下一轮起挪到末尾`);
     return true;
@@ -324,8 +328,8 @@ function runCheckup(chat) {
     }
     const pct = Math.round(100 * same / total);
     // 1.7.6:把 <user_input> 包裹归一化后再比一遍——预设正则每轮包的/没包的差异
-    // 会把同一条消息判成"变了"。去掉包裹标签再比,才能看到真实的缓存断点。
-    const strip = (t) => t.replace(/<user_input>|<\/user_input>/gi, '');
+    // 会把同一条消息判成"变了"。标签换成空格再压平空白,去掉包裹+其后空格的影响。
+    const strip = (t) => t.replace(/<\s*\/?\s*user_input\s*>/gi, ' ').replace(/\s+/g, ' ').trim();
     let sameN = 0, kN = 0, posN = 0;
     for (; kN < now.length && kN < prev.length; kN++) {
         if (now[kN].role !== prev[kN].role) break;
@@ -355,8 +359,8 @@ function runCheckup(chat) {
         itemPrev: dbgItem(prev, k),
         headNow: k < now.length ? snippet(now[k].text, 0).slice(0, 50) : '',
         headPrev: k < prev.length ? snippet(prev[k]?.text || '', 0).slice(0, 50) : '',
-        headNowLong: k < now.length ? snippet(now[k].text, 0).slice(0, 120) : '',
-        headPrevLong: k < prev.length ? snippet(prev[k]?.text || '', 0).slice(0, 120) : '',
+        headNowLong: k < now.length ? String(now[k].text || '').slice(0, 150).replace(/\s+/g, ' ') : '',
+        headPrevLong: k < prev.length ? String(prev[k]?.text || '').slice(0, 150).replace(/\s+/g, ' ') : '',
         hidden: hidden.length ? `剔除隐藏楼${hidden.length}条：raw第${hidden.map(h => h.i + 1).join(',')}条` : '无隐藏楼',
         stateSlot: (() => { const p = extension_prompts['baibai_book_memory_state']; return p ? `位置${p.position}/深度${p.depth}/字数${String(p.value || '').length}` : '槽不存在'; })(),
         histLen: String(extension_prompts[BAIBAI_HISTORY]?.value || '').length,
@@ -462,7 +466,7 @@ async function buildReport() {
         `最近一轮：挪了 ${STAT.moved} 条世界书，收尾 ${STAT.flattened} 条深度条目，向量召回 ${STAT.vectors ? '已挪' : '无/未挪'}，插件注入挪了 ${STAT.ext} 条，简报块挪尾 ${STAT.briefMoved} 条，最终提示词重排 ${STAT.briefTail} 条`,
         `拦截器时注入槽：${STAT.preSlots || '无'}`,
         `拦截器轨迹（本次会话）：${STAT.trace.length ? STAT.trace.join('｜') : '无'}`,
-        `事件自检：模块启动=${STAT.bootAt}｜就绪=${STAT.readyAt || '未'}｜世界书加载事件 ${STAT.wiEvents} 次｜世界书激活 ${STAT.actEvents} 次｜提示词事件 ${STAT.promptEvents} 次｜拦截器函数 ${typeof globalThis.cacheFriendly_interceptor === 'function' ? '在' : '丢'}｜拦截器调用 ${STAT.runs} 次｜缓存体检开关 ${on(settings().checkup)}`,
+        `事件自检：模块启动=${STAT.bootAt}｜就绪=${STAT.readyAt || '未'}｜世界书加载事件 ${STAT.wiEvents} 次｜世界书激活 ${STAT.actEvents} 次｜提示词事件 ${STAT.promptEvents} 次（副API ${STAT.subEvents || 0} 次已跳过）｜拦截器函数 ${typeof globalThis.cacheFriendly_interceptor === 'function' ? '在' : '丢'}｜拦截器调用 ${STAT.runs} 次｜缓存体检开关 ${on(settings().checkup)}`,
         `检测到在变、已挪走的插件注入：${(extVolatileSet() || []).join('、') || '无'}`,
         `柏宝书特判：历史摘要 ${s.baibaiHistory ? '变了就挪尾' : '保留顶部'}｜状态快照 / 向量召回 变了就挪尾｜历史摘要本轮在变：${BAIBAI_STAT.historyChanging ? '是' : '无/未检测'}`,
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
@@ -520,10 +524,29 @@ function markCache(message, ttl) {
     return true;
 }
 
+// ── 副API请求识别（1.7.8）────────────────────────────────────
+// 柏宝书借酒馆预设/主API发摘要、向量重写等副请求:同一聊天、同 chatId,
+// 开头带同一预设(破限),但任务正文不经 USER_INPUT 正则与宏管线(client.ts:913)。
+// 这些请求也会触发 CHAT_COMPLETION_PROMPT_READY,混进体检会把主提示词比错。
+// 特征:预设模式带 [BBS_REQ:/[BBS_WI: 标记;摘要正文带【用户·/【角色·;重写请求末尾用户消息以「记住你的任务」开头。
+function isSubApiChat(chat) {
+    for (const m of chat) {
+        const t = msgText(m) || '';
+        if (t.includes('[BBS_REQ:') || t.includes('[BBS_WI:')) return true;
+        if (t.includes('【用户·') || t.includes('【角色·')) return true;
+    }
+    for (let i = chat.length - 1; i >= 0; i--) {
+        if (chat[i].role === 'user') return (msgText(chat[i]) || '').indexOf('记住你的任务') === 0;
+    }
+    return false;
+}
+
 function onPromptReady(data) {
     const s = settings();
     STAT.promptEvents = (STAT.promptEvents || 0) + 1;
     if (!data || data.dryRun || !Array.isArray(data.chat)) return;
+    // 副API请求:不重排(会把简报挪到 CoT 锁后面、干扰柏宝书)、不体检(避免主/副交叉比较)
+    if (isSubApiChat(data.chat)) { STAT.subEvents = (STAT.subEvents || 0) + 1; return; }
     // 1.7.5:柏宝书状态快照是 IN_CHAT 深度 1/2 的槽,1.20.1 的注入管线不把它放聊天末尾,
     // 改槽深度拦不住(它每轮 refreshInjection 还会写回)。这里在最终提示词数组上原地重排:
     // 把以「记忆系统私密简报」开头的消息从原位 splice 到数组末尾。只重排数组元素顺序,
