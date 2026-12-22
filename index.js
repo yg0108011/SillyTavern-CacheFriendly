@@ -71,6 +71,7 @@ function shouldMove(entry, s) {
 
 function onEntriesLoaded(lore) {
     const s = settings();
+    STAT.wiEvents = (STAT.wiEvents || 0) + 1;
     let moved = 0, flattened = 0;
     for (const list of [lore.globalLore, lore.characterLore, lore.chatLore, lore.personaLore]) {
         if (!Array.isArray(list)) continue;
@@ -179,8 +180,8 @@ globalThis.cacheFriendly_interceptor = async function (chat) {
     const s = settings();
     // 1.7.6:记录拦截器执行轨迹——柏宝书副API也可能触发拦截器,挪了 0 条的原因要能看到
     STAT.runs = (STAT.runs || 0) + 1;
-    STAT.trace = (STAT.trace || []) + [`run${STAT.runs}:ext=${STAT.ext},stateDepth=${extension_prompts['baibai_book_memory_state']?.depth},listHasState=${(extVolatileSet() || []).includes('baibai_book_memory_state')}`];
-    STAT.trace = STAT.trace.slice(-6);
+    STAT.trace.push(`run${STAT.runs}:ext=${STAT.ext},stateDepth=${extension_prompts['baibai_book_memory_state']?.depth},listHasState=${(extVolatileSet() || []).includes('baibai_book_memory_state')}`);
+    if (STAT.trace.length > 6) STAT.trace.shift();
     // 1.7.4:拦截器收到的 chat 是酒馆过滤后的副本数组。柏宝书(或它的新版)把「记忆系统私密简报」
     // 插在聊天中段、且内容每轮都变，会打碎它后面整段缓存。这里把简报块从原位挪到数组末尾：
     // 只动这份副本(酒馆对这份数组做的过滤本来就产生了新数组),不碰真实聊天数据。
@@ -224,7 +225,7 @@ globalThis.cacheFriendly_interceptor = async function (chat) {
 // 掉下来时指出从哪儿开始变的，尽量认出是哪条世界书 / 角色卡哪一栏 / 向量召回。
 // 只在本地比，不发任何请求；只看文字，不看缓存标记。
 const CHECK = { chatId: null, prev: null, wiNow: [], wiPrev: [], history: [] };
-const STAT = { moved: 0, flattened: 0, vectors: 0, ext: 0, briefMoved: 0, briefTail: 0, preSlots: '', runs: 0, trace: [] };   // 最近一轮挪了多少，给测试报告用
+const STAT = { moved: 0, flattened: 0, vectors: 0, ext: 0, briefMoved: 0, briefTail: 0, preSlots: '', runs: 0, trace: [], bootAt: new Date().toLocaleTimeString(), readyAt: '', wiEvents: 0, actEvents: 0, promptEvents: 0 };   // 最近一轮挪了多少，给测试报告用
 
 function msgText(m) {
     if (!m) return '';
@@ -234,6 +235,7 @@ function msgText(m) {
 }
 
 function onWorldInfoActivated(entries) {
+    STAT.actEvents = (STAT.actEvents || 0) + 1;
     CHECK.wiPrev = CHECK.wiNow;   // 上一轮亮过、这一轮灭了的条目，也要认得出来
     CHECK.wiNow = Array.isArray(entries) ? entries.map(e => ({ id: entryId(e), name: e.comment || (Array.isArray(e.key) ? e.key.join(',') : '') || `#${e.uid}`, text: String(e.content || '') })) : [];
     // 宏在激活时已经替换好了：跟上一轮比，真变了就记下来
@@ -460,6 +462,7 @@ async function buildReport() {
         `最近一轮：挪了 ${STAT.moved} 条世界书，收尾 ${STAT.flattened} 条深度条目，向量召回 ${STAT.vectors ? '已挪' : '无/未挪'}，插件注入挪了 ${STAT.ext} 条，简报块挪尾 ${STAT.briefMoved} 条，最终提示词重排 ${STAT.briefTail} 条`,
         `拦截器时注入槽：${STAT.preSlots || '无'}`,
         `拦截器轨迹（本次会话）：${STAT.trace.length ? STAT.trace.join('｜') : '无'}`,
+        `事件自检：模块启动=${STAT.bootAt}｜就绪=${STAT.readyAt || '未'}｜世界书加载事件 ${STAT.wiEvents} 次｜世界书激活 ${STAT.actEvents} 次｜提示词事件 ${STAT.promptEvents} 次｜拦截器函数 ${typeof globalThis.cacheFriendly_interceptor === 'function' ? '在' : '丢'}｜拦截器调用 ${STAT.runs} 次｜缓存体检开关 ${on(settings().checkup)}`,
         `检测到在变、已挪走的插件注入：${(extVolatileSet() || []).join('、') || '无'}`,
         `柏宝书特判：历史摘要 ${s.baibaiHistory ? '变了就挪尾' : '保留顶部'}｜状态快照 / 向量召回 变了就挪尾｜历史摘要本轮在变：${BAIBAI_STAT.historyChanging ? '是' : '无/未检测'}`,
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
@@ -519,6 +522,7 @@ function markCache(message, ttl) {
 
 function onPromptReady(data) {
     const s = settings();
+    STAT.promptEvents = (STAT.promptEvents || 0) + 1;
     if (!data || data.dryRun || !Array.isArray(data.chat)) return;
     // 1.7.5:柏宝书状态快照是 IN_CHAT 深度 1/2 的槽,1.20.1 的注入管线不把它放聊天末尾,
     // 改槽深度拦不住(它每轮 refreshInjection 还会写回)。这里在最终提示词数组上原地重排:
@@ -621,6 +625,7 @@ function addSettingsUi() {
 jQuery(() => {
     settings();
     addSettingsUi();
+    STAT.readyAt = new Date().toLocaleTimeString();
     eventSource.on(event_types.WORLDINFO_ENTRIES_LOADED, onEntriesLoaded);
     eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
     eventSource.on(event_types.WORLD_INFO_ACTIVATED, onWorldInfoActivated);
