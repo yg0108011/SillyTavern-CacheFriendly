@@ -182,6 +182,24 @@ function trackStaticWI() {
             WI_STATIC.delete(id);
         }
     }
+    // 1.7.11:「自定义深度世界书」条目不走 worldInfo.entries 的贴楼位置,
+    // 而是以 customDepthWI 开头的扩展提示槽注入。同样按签名跟踪静态大条目。
+    for (const key of Object.keys(extension_prompts)) {
+        if (!/^customDepthWI/i.test(key)) continue;
+        const text = String(extension_prompts[key]?.value || '');
+        if (text.length < WI_MIN_LEN) continue;
+        const sig = `${text.length}:${text.slice(0, 100)}:${text.slice(-100)}`;
+        const before = WI_SIG.get(key);
+        WI_SIG.set(key, sig);
+        if (before === undefined) continue;
+        if (before === sig) {
+            const cur = WI_STATIC.get(key) || { name: key, len: text.length, rounds: 0 };
+            cur.rounds += 1;
+            WI_STATIC.set(key, cur);
+        } else {
+            WI_STATIC.delete(key);
+        }
+    }
 }
 
 function staticWIHint() {
