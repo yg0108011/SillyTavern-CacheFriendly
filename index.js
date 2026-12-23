@@ -620,7 +620,16 @@ function upJudge() {
     // 1.7.22:先扫最近几条——只要有「间隔很短+前缀一半以上没变+读0」,就是上游的锅,
     // 别让最新一条的「正常过期」结论把实锤盖住(实测:距上轮30秒+前缀80%仍读0)
     const fresh0 = UP.hist.find(r => r.tag === '主聊天' && r.usageSeen && r.read === 0 && r.gap != null && r.gap < 240 && (r.pct ?? 0) >= 50);
-    if (fresh0) return `上游问题:${fresh0.t} 那轮距上轮仅${fmtGap(fresh0.gap)}、前缀${fresh0.pct}%仍0缓存 → 该通道/节点没给缓存(不是提示词也不是TTL)。同供应商其他模型若正常命中(见捕获明细),基本坐实`;
+    if (fresh0) {
+        // 1.7.29:上一轮必须完整读完且有用量,它的缓存写入才算数。上一轮若被中止/出错/无用量,
+        // 缓存大概率没写上,短间隔+0缓存只是假象——连续重新生成最容易触发,别冤枉上游。
+        const i = UP.hist.indexOf(fresh0);
+        const prev = UP.hist[i + 1];
+        if (!prev || prev.tag !== '主聊天' || prev.usageSeen !== '有') {
+            return `0缓存疑似假象:${fresh0.t} 那轮距上轮仅${fmtGap(fresh0.gap)}、前缀${fresh0.pct}%,但上一轮(${prev ? prev.t : '?'})没读全(被中止/出错/无用量),缓存大概率没写上,短间隔不算数。等连续两轮都完整读完仍0缓存,再判上游问题`;
+        }
+        return `上游问题:${fresh0.t} 那轮距上轮仅${fmtGap(fresh0.gap)}、前缀${fresh0.pct}%仍0缓存 → 该通道/节点没给缓存(不是提示词也不是TTL)。同供应商其他模型若正常命中(见捕获明细),基本坐实`;
+    }
     // 1.7.20:0 缓存时先看距上轮多久——隐式缓存 TTL 实测只有约4分钟(≤3.5分钟全命中、≥4分钟全零),
     // 隔久了过期是正常的,不能怪上游节点。
     if (rec.gap != null && rec.gap >= 240) return `0缓存属正常过期:距上轮同类型请求 ${fmtGap(rec.gap)},超过隐式缓存TTL(实测≈4分钟)。想保缓存就4分钟内连聊,或问中转是否支持显式缓存(cachedContent)`;
