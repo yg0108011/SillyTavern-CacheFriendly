@@ -428,7 +428,14 @@ function wrapFetch() {
                         // 1.7.21:保活续命的数据来源——最后一轮主聊天的消息体+稳定前缀长度
                         UP.mainInFlight = (UP.mainInFlight || 0) + 1;
                         UP.lastUserAt = t0;
-                        UP.lastMain = { url, data };
+                        // 1.7.24:原请求的 headers 一并记下(可能带鉴权),保活重发必须原样带上,
+                        // 否则直连网关的请求无头重发会被拒,保活永远失败
+                        let lmHeaders = null;
+                        try {
+                            const h = (init && init.headers) || (typeof input !== 'string' && input && input.headers) || null;
+                            if (h) lmHeaders = Object.fromEntries(new Headers(h).entries());
+                        } catch { /* 拿不到就算了 */ }
+                        UP.lastMain = { url, data, headers: lmHeaders };
                         UP.lastStableCount = UP.changedAt ? UP.changedAt - 1 : Math.max(0, msgs.length - 1);
                     }
                     UP.hist.unshift(rec);
@@ -496,7 +503,7 @@ function hookUpstreamProbe() {
 // 开启后每3分钟把「上轮主聊天的稳定前缀」重发一次(max_tokens=1,其余字段照旧),
 // 让上游缓存条目续期。单次约¥0.01(前缀按缓存读价1/20计),半小时内没发消息自动关闭,
 // 人走了不继续烧钱。只对主聊天接口生效,不碰副API/摘要。
-const KA = { count: 0, lastAt: 0, lastRead: null, miss: 0, unknown: 0 };
+const KA = { count: 0, lastAt: 0, lastRead: null, miss: 0, unknown: 0, lastDetail: '' };
 function sendKeepAlive() {
     const lm = UP.lastMain;
     if (!lm || !Array.isArray(lm.data?.messages)) return;
@@ -504,25 +511,32 @@ function sendKeepAlive() {
     const n = UP.lastStableCount > 0 ? UP.lastStableCount : Math.max(0, msgs.length - 1);
     if (n <= 0 || n >= msgs.length) return;
     const body = Object.assign({}, lm.data, { messages: msgs.slice(0, n).concat({ role: 'user', content: '…' }), max_tokens: 1 });
-    const init = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), __cfKeepAlive: true };
+    // 1.7.24:带上原始请求的 headers(可能含鉴权),只覆盖 Content-Type——无头重发会被网关拒收
+    const init = { method: 'POST', headers: Object.assign({}, lm.headers || {}, { 'Content-Type': 'application/json' }), body: JSON.stringify(body), __cfKeepAlive: true };
     globalThis.fetch(lm.url, init).then((res) => {
         KA.count++;
         KA.lastAt = Date.now();
-        if (res && res.ok) {
-            res.text().then((t) => {
-                const tmp = { read: null };
-                fillRecFromText(tmp, t);
-                KA.lastRead = tmp.read;
-                // 1.7.23:区分两种证据——「空手」(响应里明说缓存读=0,通道真没给缓存,
-                // 3次自关)和「无用量」(响应里解析不到用量,可能只是格式问题,6次才自关)
-                if (tmp.read > 0) { KA.miss = 0; KA.unknown = 0; }
-                else if (tmp.read === 0) KA.miss = (KA.miss || 0) + 1;
-                else KA.unknown = (KA.unknown || 0) + 1;
-            }).catch(() => { KA.lastRead = null; KA.unknown = (KA.unknown || 0) + 1; });
-        } else {
-            KA.lastRead = null;
-            KA.unknown = (KA.unknown || 0) + 1;
-        }
+        const r = res && typeof res.clone === 'function' ? res.clone() : res;   // 防别的包装抢读 body
+        r.text().then((t) => {
+            if (!res || !res.ok) {
+                // 1.7.24:失败也留痕,报告里能看到具体原因(之前只记「无用量」,没法排查)
+                KA.lastRead = null;
+                KA.lastDetail = `HTTP ${res ? res.status : '网络失败'}｜${String(t || '').slice(0, 100)}`;
+                KA.unknown = (KA.unknown || 0) + 1;
+                if (settings().log) console.log('[Cache Friendly] 保活请求失败:', KA.lastDetail);
+                return;
+            }
+            const tmp = { read: null };
+            fillRecFromText(tmp, t);
+            KA.lastRead = tmp.read;
+            KA.lastDetail = (tmp.usageSeen === '无') ? `200但用量不可见｜${String(t || '').slice(0, 100)}` : '';
+            if (settings().log) console.log('[Cache Friendly] 保活响应:', tmp.usageSeen, '读', tmp.read);
+            // 1.7.23:区分两种证据——「空手」(响应里明说缓存读=0,通道真没给缓存,
+            // 3次自关)和「无用量」(响应里解析不到用量,可能只是格式问题,6次才自关)
+            if (tmp.read > 0) { KA.miss = 0; KA.unknown = 0; }
+            else if (tmp.read === 0) KA.miss = (KA.miss || 0) + 1;
+            else KA.unknown = (KA.unknown || 0) + 1;
+        }).catch(() => { KA.lastRead = null; KA.unknown = (KA.unknown || 0) + 1; });
     }).catch(() => { /* 保活失败不影响业务 */ });
 }
 function keepAliveTick() {
@@ -998,7 +1012,7 @@ async function buildReport() {
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `建议挪到聊天前的大世界书（内容几轮不变却贴楼、每轮白付全价）：${staticWIHint()}`,
         `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了(下次检查会抢回)') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}${UP.replaced ? `｜被换掉过${UP.replaced}次,最近${UP.lastReplacedAt}` : ''}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${upHostNote(oai.custom_url)}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + '/' + maskPath(x.split('/').slice(1).join('/'), true)).join(' ') || '无'}｜判定：${upJudge()}`,
-        `保活续命：${s.keepAlive ? `开｜已发 ${KA.count} 次｜上次 ${KA.lastAt ? new Date(KA.lastAt).toTimeString().slice(0, 8) : '-'}｜上次读 ${KA.lastRead ?? '-'}${KA.miss ? `(空手${KA.miss}/3次自关)` : ''}${KA.unknown ? `(无用量${KA.unknown}/6次自关)` : ''}｜每3分钟一次,半小时无消息自动关` : `关${(KA.miss || KA.unknown) ? `(空手${KA.miss}次/无用量${KA.unknown}次)` : ''}`}`,
+        `保活续命：${s.keepAlive ? `开｜已发 ${KA.count} 次｜上次 ${KA.lastAt ? new Date(KA.lastAt).toTimeString().slice(0, 8) : '-'}｜上次读 ${KA.lastRead ?? '-'}${KA.miss ? `(空手${KA.miss}/3次自关)` : ''}${KA.unknown ? `(无用量${KA.unknown}/6次自关)` : ''}｜每3分钟一次,半小时无消息自动关` : `关${(KA.miss || KA.unknown) ? `(空手${KA.miss}次/无用量${KA.unknown}次)` : ''}`}${KA.lastDetail ? `｜上次保活异常:${KA.lastDetail}` : ''}`,
         `捕获明细：${UP.hist.length ? UP.hist.map(r => `${r.t} ${r.tag} ${r.n}条 前缀${r.pct === null ? '-' : r.pct + '%'} 距上轮${fmtGap(r.gap)} 读${r.read ?? '-'} 写${r.write ?? '-'}${r.usageSeen === '无' ? ' 无用量' : ''}${r.ty ? ` ty=${r.ty}` : ''}${r.mdl ? ` 请求模型:${r.mdl}` : ''}${r.meta && r.meta !== '同' ? ` 字段${r.meta}` : ''}${r.model ? ` 响应:${r.model}` : ''}${r.id3 ? ` ${r.id3}` : ''}${r.path ? ` ${r.path}` : ''}`).join('｜') : '无'}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
@@ -1161,7 +1175,14 @@ function addSettingsUi() {
     $('#extensions_settings2').append(html);
     // 12 个开关都是同一套「读当前值 → 勾了存回设置」,统一绑定
     const bindCheck = (id, key) => { $(`#${id}`).prop('checked', s[key]).on('input', function () { settings()[key] = !!$(this).prop('checked'); saveSettingsDebounced(); }); };
-    [['cf_enabled', 'enabled'], ['cf_strict', 'strictMacro'], ['cf_depth', 'depthToEnd'], ['cf_vec', 'vectorsToEnd'], ['cf_ext', 'extToEnd'], ['cf_stable_front', 'stableSlotsFront'], ['cf_keepalive', 'keepAlive'], ['cf_baibai_history', 'baibaiHistory'], ['cf_claude', 'claudeCache'], ['cf_1h', 'cache1h'], ['cf_check', 'checkup'], ['cf_check_toast', 'checkupToast'], ['cf_log', 'log']].forEach(([id, key]) => bindCheck(id, key));
+    [['cf_enabled', 'enabled'], ['cf_strict', 'strictMacro'], ['cf_depth', 'depthToEnd'], ['cf_vec', 'vectorsToEnd'], ['cf_ext', 'extToEnd'], ['cf_stable_front', 'stableSlotsFront'], ['cf_baibai_history', 'baibaiHistory'], ['cf_claude', 'claudeCache'], ['cf_1h', 'cache1h'], ['cf_check', 'checkup'], ['cf_check_toast', 'checkupToast'], ['cf_log', 'log']].forEach(([id, key]) => bindCheck(id, key));
+    // 1.7.24:重新打开保活时清零失败计数,别让上一次会话攒的「无用量6次」一开就再自关
+    $('#cf_keepalive').prop('checked', s.keepAlive).on('input', function () {
+        const on = !!$(this).prop('checked');
+        settings().keepAlive = on;
+        saveSettingsDebounced();
+        if (on) { KA.miss = 0; KA.unknown = 0; KA.lastDetail = ''; KA.lastRead = null; }
+    });
     $('#cf_report').on('click', copyReport);
 }
 
