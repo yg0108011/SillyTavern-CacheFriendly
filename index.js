@@ -229,7 +229,11 @@ function staticWIHint() {
     // 1.7.13:被宏排除的大槽也列出来,让人工判断是不是其实每轮不变(内容不变就该挪去角色定义前)
     for (const [name, v] of WI_SKIPPED) out.push(`${name}(${v.len}字,${v.why}自动判定跳过——请人工确认,每轮不变就挪「角色定义前」)`);
     // 1.7.14:customDepthWI 大槽逐轮跟踪:变没变、变在哪,直接亮出来
-    for (const [name, v] of CW_TRACK) out.push(`${name}(${v.len}字,宏=${v.vol ? '有' : '无'},${v.same >= 1 ? `已${v.same}轮不变` : v.diffAt !== null ? `本轮与上轮不同@第${v.diffAt}字` : '首轮'})`);
+    // 1.7.22:已经在上面「已N轮不变」里列过的槽,这里不再重复
+    for (const [name, v] of CW_TRACK) {
+        if (WI_STATIC.has(name)) continue;
+        out.push(`${name}(${v.len}字,宏=${v.vol ? '有' : '无'},${v.same >= 1 ? `已${v.same}轮不变` : v.diffAt !== null ? `本轮与上轮不同@第${v.diffAt}字` : '首轮'})`);
+    }
     return out.length ? out.join('｜') : '无';
 }
 
@@ -486,7 +490,7 @@ function hookUpstreamProbe() {
 // 开启后每3分钟把「上轮主聊天的稳定前缀」重发一次(max_tokens=1,其余字段照旧),
 // 让上游缓存条目续期。单次约¥0.01(前缀按缓存读价1/20计),半小时内没发消息自动关闭,
 // 人走了不继续烧钱。只对主聊天接口生效,不碰副API/摘要。
-const KA = { count: 0, lastAt: 0, lastRead: null };
+const KA = { count: 0, lastAt: 0, lastRead: null, noHit: 0 };
 function sendKeepAlive() {
     const lm = UP.lastMain;
     if (!lm || !Array.isArray(lm.data?.messages)) return;
@@ -503,9 +507,13 @@ function sendKeepAlive() {
                 const tmp = { read: null };
                 fillRecFromText(tmp, t);
                 KA.lastRead = tmp.read;
-            }).catch(() => { KA.lastRead = null; });
+                // 1.7.22:读不到缓存=这次续命白发了(通道可能不给缓存,前缀全价照付)。
+                // 连续3次空手自动关保活,防白烧钱。
+                KA.noHit = tmp.read > 0 ? 0 : (KA.noHit || 0) + 1;
+            }).catch(() => { KA.lastRead = null; KA.noHit = (KA.noHit || 0) + 1; });
         } else {
             KA.lastRead = null;
+            KA.noHit = (KA.noHit || 0) + 1;
         }
     }).catch(() => { /* 保活失败不影响业务 */ });
 }
@@ -523,6 +531,16 @@ function keepAliveTick() {
         if (s.log) console.log('[Cache Friendly] 保活续命:半小时无消息,自动关闭');
         return;
     }
+    // 1.7.22:连续3次续命都没读到缓存——通道大概率不给缓存,再发也是全价白烧,自动关
+    if ((KA.noHit || 0) >= 3) {
+        settings().keepAlive = false;
+        saveSettingsDebounced();
+        const el = document.getElementById('cf_keepalive');
+        if (el) el.checked = false;
+        if (typeof toastr !== 'undefined') toastr.warning('连续3次保活都没读到缓存,该通道可能不给缓存,保活续命已自动关闭', '缓存友好');
+        if (s.log) console.log('[Cache Friendly] 保活续命:连续3次空手,自动关闭');
+        return;
+    }
     if (now - UP.lastUserAt < 180000) return;   // 上一轮真请求未满3分钟,缓存还活着
     if ((UP.mainInFlight || 0) > 0) return;    // 生成中,别撞请求
     if (now - KA.lastAt < 180000) return;      // 上次续命未满3分钟
@@ -538,6 +556,10 @@ function upJudge() {
     if (rec.usageSeen === '无') return '主聊天响应里没有缓存用量字段(中转没透传),拿账单对照';
     if (!rec.usageSeen) return '主聊天响应还没读全(流未结束或未捕获完整),继续聊几轮再看';
     if (rec.read > 0) return `上游给了缓存(读${rec.read}),命中正常`;
+    // 1.7.22:先扫最近几条——只要有「间隔很短+前缀一半以上没变+读0」,就是上游的锅,
+    // 别让最新一条的「正常过期」结论把实锤盖住(实测:距上轮30秒+前缀80%仍读0)
+    const fresh0 = UP.hist.find(r => r.tag === '主聊天' && r.usageSeen && r.read === 0 && r.gap != null && r.gap < 240 && (r.pct ?? 0) >= 50);
+    if (fresh0) return `上游问题:${fresh0.t} 那轮距上轮仅${fmtGap(fresh0.gap)}、前缀${fresh0.pct}%仍0缓存 → 该通道/节点没给缓存(不是提示词也不是TTL)。同供应商其他模型若正常命中(见捕获明细),基本坐实`;
     // 1.7.20:0 缓存时先看距上轮多久——隐式缓存 TTL 实测只有约4分钟(≤3.5分钟全命中、≥4分钟全零),
     // 隔久了过期是正常的,不能怪上游节点。
     if (rec.gap != null && rec.gap >= 240) return `0缓存属正常过期:距上轮同类型请求 ${fmtGap(rec.gap)},超过隐式缓存TTL(实测≈4分钟)。想保缓存就4分钟内连聊,或问中转是否支持显式缓存(cachedContent)`;
@@ -584,7 +606,9 @@ function moveStableSlotsFront() {
     if (!s.stableSlotsFront) return { n: 0, names: [] };
     const moved = [];
     for (const key of Object.keys(extension_prompts)) {
-        if (/^(customWIOutlet|QUIET_PROMPT|__STORY_STRING__)/.test(key)) continue;
+        // 1.7.22:pocket_phone_* 是半静态(手机聊天推进时联系人内容会更新),挪进前缀后一变
+        // 会把整段前缀砸到10%(实测),它只配待在末尾,不参与挪前
+        if (/^(customWIOutlet|QUIET_PROMPT|__STORY_STRING__|pocket_phone_)/.test(key)) continue;
         if (VECTOR_KEYS.includes(key)) continue;
         if (BAIBAI_KEYS.has(key) && key !== 'baibai_book_time_tag') continue;   // 状态快照/历史摘要/召回每轮在变,留在末尾
         if ((extVolatileSet() || []).includes(key)) continue;                  // 已知每轮变的
@@ -956,7 +980,7 @@ async function buildReport() {
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `建议挪到聊天前的大世界书（内容几轮不变却贴楼、每轮白付全价）：${staticWIHint()}`,
         `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了(下次检查会抢回)') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}${UP.replaced ? `｜被换掉过${UP.replaced}次,最近${UP.lastReplacedAt}` : ''}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${upHostNote(oai.custom_url)}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + '/' + maskPath(x.split('/').slice(1).join('/'), true)).join(' ') || '无'}｜判定：${upJudge()}`,
-        `保活续命：${s.keepAlive ? `开｜已发 ${KA.count} 次｜上次 ${KA.lastAt ? new Date(KA.lastAt).toTimeString().slice(0, 8) : '-'}｜上次读 ${KA.lastRead ?? '-'}｜每3分钟一次(≈¥0.01/次),半小时无消息自动关` : '关'}`,
+        `保活续命：${s.keepAlive ? `开｜已发 ${KA.count} 次｜上次 ${KA.lastAt ? new Date(KA.lastAt).toTimeString().slice(0, 8) : '-'}｜上次读 ${KA.lastRead ?? '-'}${KA.noHit ? `(空手${KA.noHit}次,满3次自动关)` : ''}｜每3分钟一次,半小时无消息自动关` : `关${KA.noHit ? `(上次空手${KA.noHit}次被自动关)` : ''}`}`,
         `捕获明细：${UP.hist.length ? UP.hist.map(r => `${r.t} ${r.tag} ${r.n}条 前缀${r.pct === null ? '-' : r.pct + '%'} 距上轮${fmtGap(r.gap)} 读${r.read ?? '-'} 写${r.write ?? '-'}${r.usageSeen === '无' ? ' 无用量' : ''}${r.ty ? ` ty=${r.ty}` : ''}${r.mdl ? ` 请求模型:${r.mdl}` : ''}${r.meta && r.meta !== '同' ? ` 字段${r.meta}` : ''}${r.model ? ` 响应:${r.model}` : ''}${r.id3 ? ` ${r.id3}` : ''}${r.path ? ` ${r.path}` : ''}`).join('｜') : '无'}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
@@ -1100,7 +1124,7 @@ function addSettingsUi() {
           <label class="checkbox_label"><input id="cf_stable_front" type="checkbox"> 贴楼静态槽挪前：连续2轮不变的深度0注入槽挪进主提示词</label>
           <small>酒馆把深度0的多条注入槽拼成一条尾消息（状态快照+时间锚点+口袋手机+新状态栏规则≈1.4万字），只有状态快照每轮在变，其余内容稳定却陪它每轮全价重付。开启后：连续2轮内容不变的贴楼槽（≥500字）自动挪进主提示词并入缓存前缀，每轮在变的状态快照留在末尾。前缀预计从71%提到约89%。柏宝书每轮会重置槽位，本插件每轮重新挪。</small>
           <label class="checkbox_label"><input id="cf_keepalive" type="checkbox"> 保活续命：每3分钟重发稳定前缀，让上游缓存不过期</label>
-          <small>谷歌隐式缓存约4分钟就过期。开启后，插件每3分钟把上一轮主聊天的「稳定前缀」原样重发一次（max_tokens=1，约¥0.01/次，走缓存读价1/20），把上游缓存续上；你半小时内没发消息就自动关闭，防人走了还在烧钱。只对主聊天接口生效，不碰副API/摘要。生成中不会发，不会撞请求。</small>
+          <small>谷歌隐式缓存约4分钟就过期。开启后，插件每3分钟把上一轮主聊天的「稳定前缀」原样重发一次（max_tokens=1），把上游缓存续上；你半小时内没发消息就自动关闭，防人走了还在烧钱。只对主聊天接口生效，不碰副API/摘要；生成中不会发，不会撞请求。注意：通道给缓存时每次≈¥0.01（缓存读价1/20），通道不给缓存时每次≈前缀全价（¥0.1+）；连续3次保活没读到缓存会自动关闭。</small>
           <label class="checkbox_label"><input id="cf_claude" type="checkbox"> 自定义接口用 Claude 时自动开缓存</label>
           <small>"自定义（OpenAI 兼容）"连 Claude 模型时，自动打缓存标记（system + 聊天记录滚动缓存）。接口要认这个标记才生效；用"Claude"接口的请改 config.yaml。</small>
           <label class="checkbox_label"><input id="cf_1h" type="checkbox"> 用 1 小时缓存</label>
