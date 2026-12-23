@@ -515,7 +515,7 @@ function hookUpstreamProbe() {
 // 开启后每3分钟把「上轮主聊天的稳定前缀」重发一次(max_tokens=1,其余字段照旧),
 // 让上游缓存条目续期。单次约¥0.01(前缀按缓存读价1/20计),1小时内没发消息自动关闭,
 // 人走了不继续烧钱。只对主聊天接口生效,不碰副API/摘要。
-const KA = { count: 0, lastAt: 0, lastRead: null, miss: 0, unknown: 0, lastDetail: '', lastSkip: '' };
+const KA = { count: 0, lastAt: 0, lastRead: null, miss: 0, unknown: 0, lastDetail: '', lastSkip: '', lastKeys: '', lastBodyKeys: '' };
 function sendKeepAlive() {
     const lm = UP.lastMain;
     if (!lm || !Array.isArray(lm.data?.messages)) { KA.lastSkip = '还没有主聊天请求可续'; return; }
@@ -526,8 +526,31 @@ function sendKeepAlive() {
     const tailMsg = (msgs[n - 1] && msgs[n - 1].role === 'user') ? [] : [{ role: 'user', content: '…' }];
     // stream改false拿整段JSON响应,用量解析不用扫SSE;max_tokens提到16(思维模型下限过小会被拒);
     // 剔除stream_options/tools/tool_choice,避免非流式+16token下触发工具调用或参数冲突
-    const body = Object.assign({}, lm.data, { messages: msgs.slice(0, n).concat(tailMsg), max_tokens: 16, stream: false });
+    const body = Object.assign({}, lm.data, { messages: msgs.slice(0, n).concat(tailMsg), max_tokens: 16, max_completion_tokens: 16, stream: false });
     delete body.stream_options; delete body.tools; delete body.tool_choice;
+    // 1.7.30:实测保活响应输出2,048字(账单¥0.08/次,是「1毛多」的元凶)——服务端重建请求时
+    // include_body 的附加参数最后合并、能覆盖顶层 max_tokens,所以顶层和 include_body 里的
+    // max_tokens/max_completion_tokens 全压到16,输出成本从¥0.08压到≈¥0.0006
+    if (typeof body.custom_include_body === 'string' && /\bmax_(completion_)?tokens\b/i.test(body.custom_include_body)) {
+        body.custom_include_body = body.custom_include_body
+            .replace(/"max_tokens"\s*:\s*\d+/gi, '"max_tokens": 16')
+            .replace(/"max_completion_tokens"\s*:\s*\d+/gi, '"max_completion_tokens": 16')
+            .replace(/\b(max_tokens|max_completion_tokens)\s*:\s*["']?\d+["']?/gi, '$1: 16');
+    }
+    // 1.7.30:请求体字段名留进报告——若输出还是压不住,字段名直接暴露是哪个配置在覆盖(只记键名,不带值)
+    KA.lastKeys = String(Object.keys(lm.data).slice(0, 30).join('、')).slice(0, 200);
+    KA.lastBodyKeys = '';
+    try {
+        const ib = lm.data.custom_include_body;
+        if (typeof ib === 'string' && ib.trim()) {
+            try { KA.lastBodyKeys = Object.keys(JSON.parse(ib)).join('、'); }
+            catch {
+                const ks = [...ib.matchAll(/^[\s-]*["']?([A-Za-z_][\w.]*)["']?\s*:/gm)].map(m => m[1]);
+                KA.lastBodyKeys = [...new Set(ks)].join('、');
+            }
+        }
+    } catch { /* 键名提取失败不影响 */ }
+    KA.lastBodyKeys = String(KA.lastBodyKeys).slice(0, 200);
     // 1.7.24:带上原始请求的 headers(可能含鉴权),只覆盖 Content-Type——无头重发会被网关拒收
     // 1.7.28:必须用 Headers.set 替换(大小写不敏感)。之前 Object.assign 把原请求的小写 content-type
     // 和大写 Content-Type 都留了下来,fetch 会合并成 "application/json, application/json",
@@ -1050,7 +1073,7 @@ async function buildReport() {
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `建议挪到聊天前的大世界书（内容几轮不变却贴楼、每轮白付全价）：${staticWIHint()}`,
         `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了(下次检查会抢回)') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}${UP.replaced ? `｜被换掉过${UP.replaced}次,最近${UP.lastReplacedAt}` : ''}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${upHostNote(oai.custom_url)}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + '/' + maskPath(x.split('/').slice(1).join('/'), true)).join(' ') || '无'}｜判定：${upJudge()}`,
-        `保活续命：${s.keepAlive ? `开｜已发 ${KA.count} 次｜上次 ${KA.lastAt ? new Date(KA.lastAt).toTimeString().slice(0, 8) : '-'}｜上次读 ${KA.lastRead ?? '-'}${KA.miss ? `(空手${KA.miss}/3次自关)` : ''}${KA.unknown ? `(无用量${KA.unknown}/6次自关)` : ''}${KA.count === 0 ? `｜上次检查:${KA.lastSkip || '尚未检查'}` : ''}｜每3分钟一次,1小时无消息自动关` : `关${(KA.miss || KA.unknown) ? `(空手${KA.miss}次/无用量${KA.unknown}次)` : ''}`}${KA.lastDetail ? `｜上次保活异常:${KA.lastDetail}` : ''}`,
+        `保活续命：${s.keepAlive ? `开｜已发 ${KA.count} 次｜上次 ${KA.lastAt ? new Date(KA.lastAt).toTimeString().slice(0, 8) : '-'}｜上次读 ${KA.lastRead ?? '-'}${KA.miss ? `(空手${KA.miss}/3次自关)` : ''}${KA.unknown ? `(无用量${KA.unknown}/6次自关)` : ''}${KA.count === 0 ? `｜上次检查:${KA.lastSkip || '尚未检查'}` : ''}｜每3分钟一次,1小时无消息自动关` : `关${(KA.miss || KA.unknown) ? `(空手${KA.miss}次/无用量${KA.unknown}次)` : ''}`}${KA.count > 0 ? `｜请求字段:${KA.lastKeys}${KA.lastBodyKeys ? `｜include_body键:${KA.lastBodyKeys}` : ''}` : ''}${KA.lastDetail ? `｜上次保活异常:${KA.lastDetail}` : ''}`,
         `捕获明细：${UP.hist.length ? UP.hist.map(r => `${r.t} ${r.tag} ${r.n}条 前缀${r.pct === null ? '-' : r.pct + '%'} 距上轮${fmtGap(r.gap)} 读${r.read ?? '-'} 写${r.write ?? '-'}${r.usageSeen === '无' ? ' 无用量' : ''}${r.ty ? ` ty=${r.ty}` : ''}${r.mdl ? ` 请求模型:${r.mdl}` : ''}${r.meta && r.meta !== '同' ? ` 字段${r.meta}` : ''}${r.model ? ` 响应:${r.model}` : ''}${r.id3 ? ` ${r.id3}` : ''}${r.path ? ` ${r.path}` : ''}`).join('｜') : '无'}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
