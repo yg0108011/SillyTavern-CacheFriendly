@@ -241,7 +241,7 @@ const UP = {
     hooked: false, stillHooked: false, wrapErr: '', ref: null,
     hosts: [], lastPath: '', seenPosts: [],
     replaced: 0, lastReplacedAt: '',
-    hist: [],       // 1.7.15:最近6次捕获 {t,n,tag,pct,changedAt,read,write,model,id3}
+    hist: [],       // 1.7.16:最近10次捕获 {t,n,tag,pct,changedAt,read,write,model,id3,ty,mdl,meta}
     lastRec: null,
     lastByTag: {},  // tag -> 上一次该类型请求的消息数组(主聊天跟主聊天比,手机跟手机比)
 };
@@ -265,13 +265,48 @@ function upstreamCompare(msgs, tag) {
     UP.changedAt = k < cur.length ? k + 1 : null;
 }
 
-// 给请求分类:主聊天带简报块;手机子请求带手机私聊协议;摘要子请求带摘要协议
-function requestTag(msgs) {
-    const txt = msgs.slice(0, 4).map(m => String(m.content || '').slice(0, 300)).join(' ');
-    if (/手机私聊|手机聊天|pocket_status/.test(txt)) return '手机';
-    if (/〔记忆系统私密简报/.test(txt)) return '主聊天';
-    if (/【摘要|进行摘要|摘要请求/.test(txt)) return '摘要';
+// 给请求分类:主聊天带简报块(1.7.12 起简报块被挪到末尾,不能再只看头部几条);
+// 手机子请求带手机私聊协议;摘要子请求带摘要协议。带简报块的 quiet 请求判定为手机(子请求借用主槽)。
+function requestTag(msgs, meta) {
+    let brief = false, sum = false, phone = false;
+    for (const m of msgs) {
+        const t = String(m?.content ?? '');
+        if (!t) continue;
+        if (!brief && t.includes('〔记忆系统私密简报')) { brief = true; continue; }
+        if (!sum && (/【摘要/.test(t) || t.includes('进行摘要') || t.includes('摘要请求'))) { sum = true; continue; }
+        if (!phone && (/手机私聊/.test(t) || /手机聊天/.test(t) || t.includes('pocket_status'))) phone = true;
+    }
+    if (brief && String(meta?.type ?? '') !== 'quiet') return '主聊天';
+    if (sum) return '摘要';
+    if (phone || brief) return '手机';
     return '其他';
+}
+
+// 服务端(酒馆)转发时只带这些字段+custom_include_body/exclude_body 合并,其余内部字段(secret_id等)不上游。
+// 前缀比对要排除酒馆内部字段的干扰,把它们单列出来,变了就单独亮出来。
+const UP_META_KEYS = ['model', 'temperature', 'max_tokens', 'max_completion_tokens', 'stream', 'presence_penalty', 'frequency_penalty', 'top_p', 'top_k', 'logit_bias', 'seed', 'n', 'logprobs', 'top_logprobs', 'type', 'chat_completion_source', 'custom_url', 'custom_include_body', 'custom_exclude_body', 'custom_include_headers'];
+function upMetaSig(data) {
+    if (!data || typeof data !== 'object') return '';
+    const out = [];
+    for (const k of UP_META_KEYS) {
+        if (data[k] === undefined) continue;
+        out.push(`${k}=${typeof data[k] === 'string' ? data[k] : JSON.stringify(data[k])}`);
+    }
+    if (Array.isArray(data.stop)) out.push(`stop=${JSON.stringify(data.stop)}`);
+    if (Array.isArray(data.tools)) out.push(`tools=${JSON.stringify(data.tools)}`);
+    if (data.json_schema) out.push('json_schema=1');
+    return out.join('|');
+}
+const UP_META_LAST = {};   // tag -> 上一次同类请求的 meta sig
+function upMetaDiff(tag, sig) {
+    const prev = UP_META_LAST[tag];
+    UP_META_LAST[tag] = sig;
+    if (prev === undefined) return '首';
+    if (prev === sig) return '同';
+    const toMap = (s) => { const m = {}; for (const seg of s.split('|')) { const i = seg.indexOf('='); if (i > 0) m[seg.slice(0, i)] = seg.slice(i + 1); } return m; };
+    const a = toMap(prev), b = toMap(sig);
+    const changed = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(k => a[k] !== b[k]);
+    return changed.length ? `变(${changed.slice(0, 4).join(',')})` : '同';
 }
 
 function readUsage(json) {
@@ -307,6 +342,18 @@ function maskPathBrief(p) {
     return seg.length > 2 ? `${seg.slice(0, 2).join('/')}/…/${last}` : seg.join('/');
 }
 
+// 1.7.16:页面请求走酒馆本地代理路由(/api/backends/…),主机=页面宿主是正常架构,
+// 之前拿它跟 custom_url 比、报「与custom_url不同!」是误报。这里改成说人话。
+function upHostNote(customUrl) {
+    const localHost = (typeof location !== 'undefined' && location.host) || '';
+    if (!UP.hosts.length) return '';
+    const allLocal = !!localHost && UP.hosts.every(h => h === localHost);
+    if (allLocal) return `＝页面宿主(请求经酒馆本地代理转发上游,属正常)`;
+    if (localHost) return `｜页面宿主 ${maskHost(localHost)}(有请求不经本地代理,注意)`;
+    const host = String(customUrl || '').split('/')[2] || '';
+    return host ? (UP.hosts.some(h => h === host) ? '｜与custom_url一致' : '｜与custom_url不同!') : '';
+}
+
 // 兼容 OpenAl 兼容接口(chat/completions、chat-completions 代理路径)、OpenAI Responses、Gemini 原生路径
 const UP_PATH = /(chat[-_]?completions|responses|generateContent)/i;
 
@@ -331,15 +378,19 @@ function wrapFetch() {
                 if (typeof body !== 'string' && typeof input !== 'string') body = input?.body;   // fetch(Request) 时 body 在 Request 上
                 if (typeof body === 'string') {
                     try {
-                        const msgs = JSON.parse(body)?.messages;
+                        const data = JSON.parse(body);
+                        const msgs = data?.messages;
                         if (Array.isArray(msgs) && msgs.length) {
-                            const tag = requestTag(msgs);
+                            const tag = requestTag(msgs, data);
                             upstreamCompare(msgs, tag);
                             UP.calls++; UP.read = null; UP.write = null;
-                            const rec = { t: new Date().toTimeString().slice(0, 8), n: msgs.length, tag, pct: UP.pct, changedAt: UP.changedAt, read: null, write: null, model: '', id3: '' };
+                            const rec = { t: new Date().toTimeString().slice(0, 8), n: msgs.length, tag, pct: UP.pct, changedAt: UP.changedAt, read: null, write: null, model: '', id3: '', ty: String(data?.type ?? ''), mdl: String(data?.model ?? ''), meta: upMetaDiff(tag, upMetaSig(data)) };
                             UP.lastRec = rec;
                             UP.hist.unshift(rec);
-                            if (UP.hist.length > 6) UP.hist.pop();
+                            while (UP.hist.length > 10) {
+                                const i = UP.hist.findIndex(r => r.tag === '其他');
+                                if (i > 0) UP.hist.splice(i, 1); else UP.hist.pop();
+                            }
                         }
                     } catch { /* 非JSON不管 */ }
                 } else if (body && typeof body.getReader === 'function') {
@@ -354,15 +405,19 @@ function wrapFetch() {
                             if (r.value) chunks += new TextDecoder().decode(r.value);
                         }
                         try {
-                            const msgs = JSON.parse(chunks)?.messages;
+                            const data = JSON.parse(chunks);
+                            const msgs = data?.messages;
                             if (Array.isArray(msgs) && msgs.length) {
-                                const tag = requestTag(msgs);
+                                const tag = requestTag(msgs, data);
                                 upstreamCompare(msgs, tag);
                                 UP.calls++; UP.read = null; UP.write = null;
-                                const rec = { t: new Date().toTimeString().slice(0, 8), n: msgs.length, tag, pct: UP.pct, changedAt: UP.changedAt, read: null, write: null, model: '', id3: '' };
+                                const rec = { t: new Date().toTimeString().slice(0, 8), n: msgs.length, tag, pct: UP.pct, changedAt: UP.changedAt, read: null, write: null, model: '', id3: '', ty: String(data?.type ?? ''), mdl: String(data?.model ?? ''), meta: upMetaDiff(tag, upMetaSig(data)) };
                                 UP.lastRec = rec;
                                 UP.hist.unshift(rec);
-                                if (UP.hist.length > 6) UP.hist.pop();
+                                while (UP.hist.length > 10) {
+                                    const i = UP.hist.findIndex(r => r.tag === '其他');
+                                    if (i > 0) UP.hist.splice(i, 1); else UP.hist.pop();
+                                }
                             }
                         } catch { /* 读不了就算了 */ }
                     } catch { /* 观察失败不影响请求 */ }
@@ -656,6 +711,32 @@ function runCheckup(chat) {
         headNowN: kN < now.length ? String(now[kN].text || '').slice(0, 100).replace(/\s+/g, ' ') : '',
         headPrevN: kN < prev.length ? String(prev[kN]?.text || '').slice(0, 100).replace(/\s+/g, ' ') : '',
         structMap,
+        // 1.7.16:贴楼槽位换位检测——深度0的注入槽(时间锚点/状态栏/口袋手机/简报)顺序轮次间会翻转,
+        // 一翻转前缀从那里就断了。逐轮记录每个槽在第几条,变了就亮出来。
+        slotMoves: (() => {
+            const heads = [['时间锚点', '【时间锚点要求'], ['状态栏', '【状态栏开始】'], ['简报块', BRIEF_HEAD]];
+            const ppKey = Object.keys(extension_prompts).find(k => /^pocket_phone_v1_memory_pp_.*_contact$/.test(k));
+            const ppHead = ppKey ? String(extension_prompts[ppKey]?.value || '').slice(0, 40) : '';
+            if (ppHead.length >= 8) heads.push(['口袋手机', ppHead]);
+            const posOf = (list) => {
+                const pos = {};
+                list.forEach((m, i) => {
+                    const t = String(m.text || '');
+                    for (const [name, head] of heads) {
+                        if (head && head.length >= 8 && t.startsWith(head)) pos[name] = (pos[name] || []).concat(i + 1);
+                    }
+                });
+                return pos;
+            };
+            const a = posOf(now), b = posOf(prev);
+            const moves = [];
+            for (const name of Object.keys(a)) {
+                const pa = a[name].join('+'), pb = (b[name] || []).join('+');
+                if (pb && pa !== pb) moves.push(`${name} 上轮#${pb}→本轮#${pa}`);
+            }
+            for (const name of Object.keys(b)) if (!a[name]) moves.push(`${name} 本轮没认出(上轮#${b[name].join('+')})`);
+            return moves.length ? moves.join('｜') : '无换位';
+        })(),
         hidden: hidden.length ? `剔除隐藏楼${hidden.length}条：raw第${hidden.map(h => h.i + 1).join(',')}条` : '无隐藏楼',
         stateSlot: (() => { const p = extension_prompts['baibai_book_memory_state']; return p ? `位置${p.position}/深度${p.depth}/字数${String(p.value || '').length}` : '槽不存在'; })(),
         timeTagSlot: (() => { const p = extension_prompts['baibai_book_time_tag']; const v = String(p?.value || ''); return p ? `位置${p.position}/深度${p.depth}/字数${v.length}${v ? `/开头「${v.slice(0, 24).replace(/\s+/g, ' ')}」` : '/空'}` : '槽不存在'; })(),
@@ -776,8 +857,8 @@ async function buildReport() {
         `柏宝书特判：历史摘要 ${s.baibaiHistory ? '变了就挪尾' : '保留顶部'}｜状态快照 / 向量召回 变了就挪尾｜历史摘要本轮在变：${BAIBAI_STAT.historyChanging ? '是' : '无/未检测'}`,
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `建议挪到聊天前的大世界书（内容几轮不变却贴楼、每轮白付全价）：${staticWIHint()}`,
-        `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了(下次检查会抢回)') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}${UP.replaced ? `｜被换掉过${UP.replaced}次,最近${UP.lastReplacedAt}` : ''}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${(oai.custom_url || '') ? (UP.hosts.some(h => h === String(oai.custom_url).split('/')[2]) ? '｜与custom_url一致' : '｜与custom_url不同!') : ''}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + '/' + maskPathBrief(x.split('/').slice(1).join('/'))).join(' ') || '无'}｜判定：${upJudge()}`,
-        `捕获明细：${UP.hist.length ? UP.hist.map(r => `${r.t} ${r.tag} ${r.n}条 前缀${r.pct === null ? '-' : r.pct + '%'} 读${r.read ?? '-'} 写${r.write ?? '-'}${r.model ? ` ${r.model}` : ''}${r.id3 ? ` ${r.id3}` : ''}`).join('｜') : '无'}`,
+        `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了(下次检查会抢回)') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}${UP.replaced ? `｜被换掉过${UP.replaced}次,最近${UP.lastReplacedAt}` : ''}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${upHostNote(oai.custom_url)}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + '/' + maskPathBrief(x.split('/').slice(1).join('/'))).join(' ') || '无'}｜判定：${upJudge()}`,
+        `捕获明细：${UP.hist.length ? UP.hist.map(r => `${r.t} ${r.tag} ${r.n}条 前缀${r.pct === null ? '-' : r.pct + '%'} 读${r.read ?? '-'} 写${r.write ?? '-'}${r.ty ? ` ty=${r.ty}` : ''}${r.mdl ? ` 请求模型:${r.mdl}` : ''}${r.meta && r.meta !== '同' ? ` 字段${r.meta}` : ''}${r.model ? ` 响应:${r.model}` : ''}${r.id3 ? ` ${r.id3}` : ''}`).join('｜') : '无'}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
         ...(CHECK.dbg && CHECK.dbg.at ? [
@@ -787,6 +868,7 @@ async function buildReport() {
             `变化点现场：${CHECK.dbg.itemNow}｜${CHECK.dbg.itemPrev}｜本轮开头「${CHECK.dbg.headNow}」｜上轮开头「${CHECK.dbg.headPrev}」`,
             `变化点长开头：本轮「${CHECK.dbg.headNowLong}」｜上轮「${CHECK.dbg.headPrevLong}」`,
             `断点结构地图：${CHECK.dbg.structMap}`,
+            `贴楼槽位换位：${CHECK.dbg.slotMoves}`,
             `提示词头尾：${CHECK.dbg.firstLast}`,
             `system消息位置：第 ${CHECK.dbg.sysIdx} 条`,
             `简报块最终位置：${CHECK.dbg.briefPos}`,
