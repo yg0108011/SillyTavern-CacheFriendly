@@ -515,7 +515,7 @@ function hookUpstreamProbe() {
 // 生成多久就吃掉多久TTL。开启后每3分钟把「上轮主聊天的稳定前缀」重发一次续期(1.7.32起生成
 // 吃TTL≥2.5分钟的轮次会在生成结束瞬间补发),结尾附系统指令压思维token,前缀太小时跳过。
 // 1小时内没发消息自动关闭,人走了不继续烧钱。只对主聊天接口生效,不碰副API/摘要。
-const KA = { count: 0, lastAt: 0, lastRead: null, miss: 0, unknown: 0, lastDetail: '', lastSkip: '', lastKeys: '', lastBodyKeys: '', repeated: false, lastSig: '', skipNote: '', wasInFlight: false, lastPingMsgs: null };
+const KA = { count: 0, lastAt: 0, lastRead: null, miss: 0, unknown: 0, lastDetail: '', lastSkip: '', lastKeys: '', lastBodyKeys: '', repeated: false, lastSig: '', skipNote: '', wasInFlight: false, lastPingMsgs: null, probeResult: '' };
 function sendKeepAlive() {
     const lm = UP.lastMain;
     if (!lm || !Array.isArray(lm.data?.messages)) { KA.lastSkip = '还没有主聊天请求可续'; return; }
@@ -1109,7 +1109,7 @@ async function buildReport() {
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `建议挪到聊天前的大世界书（内容几轮不变却贴楼、每轮白付全价）：${staticWIHint()}`,
         `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了(下次检查会抢回)') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}${UP.replaced ? `｜被换掉过${UP.replaced}次,最近${UP.lastReplacedAt}` : ''}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${upHostNote(oai.custom_url)}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + '/' + maskPath(x.split('/').slice(1).join('/'), true)).join(' ') || '无'}｜判定：${upJudge()}`,
-        `保活续命：${s.keepAlive ? `开｜已发 ${KA.count} 次｜上次 ${KA.lastAt ? new Date(KA.lastAt).toTimeString().slice(0, 8) : '-'}｜上次读 ${KA.lastRead ?? '-'}${KA.miss ? `(空手${KA.miss}/3次自关)` : ''}${KA.unknown ? `(无用量${KA.unknown}/6次自关)` : ''}${KA.count === 0 ? `｜上次检查:${KA.lastSkip || '尚未检查'}` : ''}${KA.skipNote ? `｜${KA.skipNote}` : ''}｜每3分钟一次,1小时无消息自动关` : `关${(KA.miss || KA.unknown) ? `(空手${KA.miss}次/无用量${KA.unknown}次)` : ''}`}${KA.count > 0 ? `｜请求字段:${KA.lastKeys}${KA.lastBodyKeys ? `｜include_body键:${KA.lastBodyKeys}` : ''}` : ''}${KA.lastDetail ? `｜上次保活异常:${KA.lastDetail}` : ''}`,
+        `保活续命：${s.keepAlive ? `开｜已发 ${KA.count} 次｜上次 ${KA.lastAt ? new Date(KA.lastAt).toTimeString().slice(0, 8) : '-'}｜上次读 ${KA.lastRead ?? '-'}${KA.miss ? `(空手${KA.miss}/3次自关)` : ''}${KA.unknown ? `(无用量${KA.unknown}/6次自关)` : ''}${KA.count === 0 ? `｜上次检查:${KA.lastSkip || '尚未检查'}` : ''}${KA.skipNote ? `｜${KA.skipNote}` : ''}｜每3分钟一次,1小时无消息自动关` : `关${(KA.miss || KA.unknown) ? `(空手${KA.miss}次/无用量${KA.unknown}次)` : ''}`}${KA.count > 0 ? `｜请求字段:${KA.lastKeys}${KA.lastBodyKeys ? `｜include_body键:${KA.lastBodyKeys}` : ''}` : ''}${KA.lastDetail ? `｜上次保活异常:${KA.lastDetail}` : ''}${KA.probeResult ? `｜显式缓存探测:${KA.probeResult}` : ''}`,
         `捕获明细：${UP.hist.length ? UP.hist.map(r => `${r.t} ${r.tag} ${r.n}条 前缀${r.pct === null ? '-' : r.pct + '%'} 距上轮${fmtGap(r.gap)} 读${r.read ?? '-'} 写${r.write ?? '-'}${r.usageSeen === '无' ? ' 无用量' : ''}${r.ty ? ` ty=${r.ty}` : ''}${r.mdl ? ` 请求模型:${r.mdl}` : ''}${r.meta && r.meta !== '同' ? ` 字段${r.meta}` : ''}${r.model ? ` 响应:${r.model}` : ''}${r.id3 ? ` ${r.id3}` : ''}${r.path ? ` ${r.path}` : ''}`).join('｜') : '无'}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
@@ -1254,6 +1254,15 @@ function addSettingsUi() {
           <small>酒馆把深度0的多条注入槽拼成一条尾消息（状态快照+时间锚点+口袋手机+新状态栏规则≈1.4万字），只有状态快照每轮在变，其余内容稳定却陪它每轮全价重付。开启后：连续2轮内容不变的贴楼槽（≥500字）自动挪进主提示词并入缓存前缀，每轮在变的状态快照留在末尾。前缀预计从71%提到约89%。柏宝书每轮会重置槽位，本插件每轮重新挪。</small>
           <label class="checkbox_label"><input id="cf_keepalive" type="checkbox"> 保活续命：每3分钟重发稳定前缀，让上游缓存不过期</label>
           <small>谷歌隐式缓存约4分钟就过期。开启后，插件每3分钟把上一轮主聊天的「稳定前缀」原样重发一次（非流式、max_tokens=16），把上游缓存续上；你1小时内没发消息就自动关闭，防人走了还在烧钱。只对主聊天接口生效，不碰副API/摘要；生成中不会发，不会撞请求。保活请求会出现在用量记录里（输入≈前缀token数）：命中时单次约¥0.01~0.02，通道不给缓存时≈前缀全价（¥0.1+）；连续3次「缓存读=0」或6次读不到用量会自动关闭。</small>
+          <hr>
+          <div style="margin:6px 0;">
+            <div class="menu_button" id="cf_probe_btn" style="width:fit-content;">🔍 探测显式缓存(cachedContent)</div>
+            <small style="display:block;margin:2px 0;">点一下直接打上游的 cachedContents 端点，验证中转商是不是真支持显式缓存。域名留空会试着从捕获的请求里猜；被 CORS 拦时会提示改用酒馆终端跑。</small>
+            <input id="cf_probe_host" class="text_pole" placeholder="上游API域名(留空自动猜)" style="width:58%;">
+            <input id="cf_probe_key" class="text_pole" type="password" placeholder="API key(可选,填了能真正创建验证)" style="width:40%;">
+            <div id="cf_probe_result" style="font-size:0.85em;margin:4px 0;word-break:break-all;">还没探测</div>
+          </div>
+          <hr>
           <label class="checkbox_label"><input id="cf_claude" type="checkbox"> 自定义接口用 Claude 时自动开缓存</label>
           <small>"自定义（OpenAI 兼容）"连 Claude 模型时，自动打缓存标记（system + 聊天记录滚动缓存）。接口要认这个标记才生效；用"Claude"接口的请改 config.yaml。</small>
           <label class="checkbox_label"><input id="cf_1h" type="checkbox"> 用 1 小时缓存</label>
@@ -1281,6 +1290,61 @@ function addSettingsUi() {
         if (on) { KA.miss = 0; KA.unknown = 0; KA.lastDetail = ''; KA.lastRead = null; }
     });
     $('#cf_report').on('click', copyReport);
+    // 1.7.34:显式缓存探测按钮——打上游 cachedContents 端点,验证中转商是不是真支持(手机酒馆不用敲命令)
+    $('#cf_probe_btn').on('click', probeExplicitCache);
+}
+
+// ── 1.7.34:显式缓存(cachedContent)探测 ─────────────────────────
+// 客服称"支持约1小时缓存",但蓝莓软糖实测隐式TTL只有5分钟左右。谷歌原生显式缓存
+// 通过 cachedContents 端点创建持久条目(默认TTL 1小时,读取刷新),跨请求存活——
+// 这才是 regenerate 场景的解法。本按钮直接探测该端点是否存在:404=没实现;401/403=端点
+// 存在(没带key);201=真支持。key 只在本机浏览器内存里,不上报不落盘。
+async function probeExplicitCache() {
+    const set = (t) => { KA.probeResult = t; const el = document.getElementById('cf_probe_result'); if (el) el.textContent = t; };
+    set('探测中…');
+    const hostIn = String(document.getElementById('cf_probe_host')?.value || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    const keyIn = String(document.getElementById('cf_probe_key')?.value || '').trim();
+    const hosts = hostIn ? [hostIn] : [];
+    try {
+        (UP.hosts || []).forEach((h) => {
+            if (h && !hosts.includes(h) && /^[a-z0-9.-]+\.[a-z]{2,}(:\d+)?$/i.test(h) && !/^(127\.|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.|localhost)/.test(h)) hosts.push(h);
+        });
+    } catch { /* 猜不到就算了 */ }
+    const host = hosts.find(Boolean);
+    if (!host) { set('没找到上游域名——把 API 域名填进域名框再点一次'); return; }
+    const model = String(UP.lastMain?.data?.model || 'gemini-4-argon');
+    const auths = keyIn ? [{ 'Authorization': 'Bearer ' + keyIn }, { 'x-goog-api-key': keyIn }] : [{}];
+    const paths = ['/v1beta/cachedContents', '/v1/cachedContents', '/cachedContents'];
+    const seen404 = []; const seen401 = []; let netErr = '';
+    for (const p of paths) {
+        for (const a of auths) {
+            for (const m of [model, 'models/' + model]) {
+                let r;
+                try {
+                    const res = await globalThis.fetch(`https://${host}${p}`, {
+                        method: 'POST',
+                        headers: Object.assign({ 'Content-Type': 'application/json' }, a),
+                        body: JSON.stringify({ model: m, contents: [{ role: 'user', parts: [{ text: 'cache probe' }] }], ttl: '3600s' }),
+                    });
+                    r = { status: res.status, body: String(await res.text()).slice(0, 400) };
+                } catch (e) { r = { status: 0, body: String(e) }; }
+                if (r.status === 200 || r.status === 201) {
+                    let name = ''; try { name = JSON.parse(r.body).name || ''; } catch { /* */ }
+                    set(`✓ 支持显式缓存!${name ? ' 缓存名:' + name : ''} (${host}${p} model=${m}) ｜ 把整段结果发给老师`);
+                    if (typeof toastr !== 'undefined') toastr.success('显式缓存探测:支持' + (name ? ':' + name : ''), '缓存友好');
+                    return;
+                }
+                if (r.status === 401 || r.status === 403) seen401.push(`${host}${p}`);
+                else if (r.status === 404) seen404.push(`${host}${p}`);
+                else if (r.status === 0) netErr = r.body;
+            }
+        }
+    }
+    if (seen401.length && !seen404.length) set(`端点存在但都要求鉴权(HTTP 401/403)(${host})——把 API key 填进key框再点一次,就能真正创建验证`);
+    else if (netErr && /Failed to fetch|NetworkError|CORS|load failed/i.test(netErr)) set(`探测被 CORS 拦截(浏览器不让页面跨域)——改用酒馆终端跑:curl -L "https://aka.doubaocdn.com/s/fR1WZpmJsM" -o cache-test.js 然后 node cache-test.js ${host} <KEY> ${model} probe`);
+    else if (netErr) set(`网络失败:${netErr.slice(0, 120)}`);
+    else set(`不支持:${host} 的 cachedContents 路径全部 404 → 该站没实现显式缓存,客服说的"一小时"不是显式缓存`);
+}
 }
 
 jQuery(() => {
