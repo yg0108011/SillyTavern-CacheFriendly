@@ -71,7 +71,7 @@ function shouldMove(entry, s) {
 
 function onEntriesLoaded(lore) {
     const s = settings();
-    STAT.wiEvents = (STAT.wiEvents || 0) + 1;
+    STAT.wiEvents++;
     let moved = 0, flattened = 0;
     for (const list of [lore.globalLore, lore.characterLore, lore.chatLore, lore.personaLore]) {
         if (!Array.isArray(list)) continue;
@@ -131,13 +131,14 @@ const BAIBAI_BLOCKS = [
 const BAIBAI_KEYS = new Set(['baibai_book_memory', BAIBAI_HISTORY, 'baibai_book_memory_state', 'baibai_book_vector_recall', 'baibai_book_time_tag']);
 const BAIBAI_STAT = { historyChanging: false };
 
+// 副API等阶段元数据未挂载时,extVolatileSet 退回这个空名单(标记不持久,下轮元数据回来再记)
+const EXT_VOLATILE_FALLBACK = [];
 function extVolatileSet() {
     const meta = SillyTavern.getContext().chatMetadata;
-    if (!meta) return EXT_VOLATILE_FALLBACK;   // 副API等阶段元数据未挂载时用兜底名单
+    if (!meta) return EXT_VOLATILE_FALLBACK;
     if (!Array.isArray(meta.cacheFriendlyVolatileExt)) meta.cacheFriendlyVolatileExt = [];
     return meta.cacheFriendlyVolatileExt;
 }
-const EXT_VOLATILE_FALLBACK = [];
 
 function markExtVolatile(key, why) {
     const list = extVolatileSet();
@@ -245,6 +246,13 @@ const UP = {
     lastByTag: {},  // tag -> 上一次该类型请求的消息数组(主聊天跟主聊天比,手机跟手机比)
 };
 
+// 两个字符串从开头数起相同的字符数(上游比对、体检、归一化共用)
+function commonPrefix(a, b) {
+    let pos = 0;
+    while (pos < a.length && pos < b.length && a[pos] === b[pos]) pos++;
+    return pos;
+}
+
 function upstreamCompare(msgs, tag) {
     const cur = msgs.map(m => `${m.role}|${m.content ?? ''}`);
     const prev = UP.lastByTag[tag];
@@ -254,10 +262,7 @@ function upstreamCompare(msgs, tag) {
     let same = 0, k = 0;
     for (; k < cur.length && k < prev.length; k++) {
         if (cur[k] === prev[k]) { same += cur[k].length; continue; }
-        const a = prev[k], b = cur[k];
-        let pos = 0;
-        while (pos < a.length && pos < b.length && a[pos] === b[pos]) pos++;
-        same += pos;
+        same += commonPrefix(prev[k], cur[k]);
         break;
     }
     UP.pct = Math.round(100 * same / total);
@@ -340,17 +345,12 @@ function maskHost(h) {
     const dot = h.lastIndexOf('.');
     return dot > 2 ? `${h.slice(0, 2)}***${h.slice(dot)}` : h.slice(0, 2) + '***';
 }
-function maskPath(p) {
+function maskPath(p, brief) {
     if (!p) return '';
     const seg = p.split('/').filter(Boolean);
     const last = seg.slice(-1)[0] || '';
+    if (brief) return seg.length > 2 ? `${seg.slice(0, 2).join('/')}/…/${last}` : seg.join('/');
     return seg.length > 1 ? `…/${last}` : `/${last}`;
-}
-function maskPathBrief(p) {
-    if (!p) return '';
-    const seg = p.split('/').filter(Boolean);
-    const last = seg.slice(-1)[0] || '';
-    return seg.length > 2 ? `${seg.slice(0, 2).join('/')}/…/${last}` : seg.join('/');
 }
 
 // 1.7.16:页面请求走酒馆本地代理路由(/api/backends/…),主机=页面宿主是正常架构,
@@ -527,29 +527,35 @@ function moveStableSlotsFront() {
     return { n: moved.length, names: moved };
 }
 
+// 把以「记忆系统私密简报」开头的消息从原位挪到数组末尾(拦截器与提示词事件共用)。
+// 只重排数组元素顺序,不换数组引用、不改任何一条的内容 —— 酒馆若发送同一引用,重排便生效。
+function moveBriefToEnd(chat) {
+    if (!Array.isArray(chat) || chat.length <= 1) return 0;
+    let moved = 0;
+    const last = msgText(chat[chat.length - 1]) || '';
+    const stopAt = last.startsWith(BRIEF_HEAD) ? 1 : 0;
+    for (let i = chat.length - 1 - stopAt; i >= 0; i--) {
+        const t = msgText(chat[i]) || '';
+        if (t.startsWith(BRIEF_HEAD)) {
+            const [m] = chat.splice(i, 1);
+            chat.push(m);
+            moved++;
+        }
+    }
+    return moved;
+}
+
 globalThis.cacheFriendly_interceptor = async function (chat) {
     const s = settings();
     // 1.7.6:记录拦截器执行轨迹——柏宝书副API也可能触发拦截器,挪了 0 条的原因要能看到
-    STAT.runs = (STAT.runs || 0) + 1;
+    STAT.runs++;
     STAT.trace.push(`run${STAT.runs}:ext=${STAT.ext},stateDepth=${extension_prompts['baibai_book_memory_state']?.depth},listHasState=${(extVolatileSet() || []).includes('baibai_book_memory_state')}`);
     if (STAT.trace.length > 6) STAT.trace.shift();
     // 1.7.4:拦截器收到的 chat 是酒馆过滤后的副本数组。柏宝书(或它的新版)把「记忆系统私密简报」
     // 插在聊天中段、且内容每轮都变，会打碎它后面整段缓存。这里把简报块从原位挪到数组末尾：
     // 只动这份副本(酒馆对这份数组做的过滤本来就产生了新数组),不碰真实聊天数据。
-    STAT.briefMoved = 0;
-    if (Array.isArray(chat)) {
-        const lastT = String(msgText(chat[chat.length - 1]) || '');
-        const stopAt = lastT.startsWith(BRIEF_HEAD) ? 1 : 0;
-        for (let i = chat.length - 1 - stopAt; i >= 0; i--) {
-            const t = String(msgText(chat[i]) || '');
-            if (t.startsWith(BRIEF_HEAD)) {
-                const [m] = chat.splice(i, 1);
-                chat.push(m);
-                STAT.briefMoved++;
-            }
-        }
-        if (STAT.briefMoved && s.log) console.log(`[Cache Friendly] moved ${STAT.briefMoved} 简报块 to the end`);
-    }
+    STAT.briefMoved = moveBriefToEnd(chat);
+    if (STAT.briefMoved && s.log) console.log(`[Cache Friendly] moved ${STAT.briefMoved} 简报块 to the end`);
     // 1.7.4 调试:记下拦截器运行时的注入槽深度(挪动之前的样子)
     STAT.preSlots = Object.entries(extension_prompts)
         .filter(([, p]) => p && p.position === extension_prompt_types.IN_CHAT && String(p.value || '').length > 8)
@@ -580,7 +586,7 @@ globalThis.cacheFriendly_interceptor = async function (chat) {
 // 掉下来时指出从哪儿开始变的，尽量认出是哪条世界书 / 角色卡哪一栏 / 向量召回。
 // 只在本地比，不发任何请求；只看文字，不看缓存标记。
 const CHECK = { chatId: null, prev: null, wiNow: [], wiPrev: [], history: [] };
-const STAT = { moved: 0, flattened: 0, vectors: 0, ext: 0, briefMoved: 0, briefTail: 0, stableFront: 0, stableFrontList: [], preSlots: '', runs: 0, trace: [], bootAt: new Date().toLocaleTimeString(), readyAt: '', wiEvents: 0, actEvents: 0, promptEvents: 0 };   // 最近一轮挪了多少，给测试报告用
+const STAT = { moved: 0, flattened: 0, vectors: 0, ext: 0, briefMoved: 0, briefTail: 0, stableFront: 0, stableFrontList: [], preSlots: '', runs: 0, trace: [], bootAt: new Date().toLocaleTimeString(), readyAt: '', wiEvents: 0, actEvents: 0, promptEvents: 0, dryEvents: 0, subEvents: 0, lenTrace: [] };   // 最近一轮挪了多少，给测试报告用
 
 function msgText(m) {
     if (!m) return '';
@@ -590,7 +596,7 @@ function msgText(m) {
 }
 
 function onWorldInfoActivated(entries) {
-    STAT.actEvents = (STAT.actEvents || 0) + 1;
+    STAT.actEvents++;
     CHECK.wiPrev = CHECK.wiNow;   // 上一轮亮过、这一轮灭了的条目，也要认得出来
     CHECK.wiNow = Array.isArray(entries) ? entries.map(e => ({ id: entryId(e), name: e.comment || (Array.isArray(e.key) ? e.key.join(',') : '') || `#${e.uid}`, text: String(e.content || '') })) : [];
     // 宏在激活时已经替换好了：跟上一轮比，真变了就记下来
@@ -673,8 +679,7 @@ function runCheckup(chat) {
     let same = 0, k = 0, pos = 0;
     for (; k < now.length && k < prev.length; k++) {
         if (now[k].role === prev[k].role && now[k].text === prev[k].text) { same += now[k].text.length; continue; }
-        const a = prev[k].text, b = now[k].text;
-        if (now[k].role === prev[k].role) { while (pos < a.length && pos < b.length && a[pos] === b[pos]) pos++; }
+        if (now[k].role === prev[k].role) pos = commonPrefix(prev[k].text, now[k].text);
         same += pos;
         break;
     }
@@ -682,13 +687,12 @@ function runCheckup(chat) {
     // 1.7.6:把 <user_input> 包裹归一化后再比一遍——预设正则每轮包的/没包的差异
     // 会把同一条消息判成"变了"。标签换成空格再压平空白,去掉包裹+其后空格的影响。
     const strip = (t) => t.replace(/<\s*\/?\s*user_input\s*>/gi, ' ').replace(/\s+/g, ' ').trim();
-    let sameN = 0, kN = 0, posN = 0;
+    let sameN = 0, kN = 0;
     for (; kN < now.length && kN < prev.length; kN++) {
         if (now[kN].role !== prev[kN].role) break;
         const a = strip(prev[kN].text), b = strip(now[kN].text);
         if (a === b) { sameN += now[kN].text.length; continue; }
-        while (posN < a.length && posN < b.length && a[posN] === b[posN]) posN++;
-        sameN += posN;
+        sameN += commonPrefix(a, b);
         break;
     }
     const pctN = Math.round(100 * sameN / total);
@@ -696,14 +700,6 @@ function runCheckup(chat) {
     let where = '';
     // 调试:把变化点现场和柏宝书槽位状态记下来,写进测试报告(1.7.3)
     const dbgItem = (list, kk) => {
-        const m = list && list[kk];
-        if (!m) return '';
-        const ex = m.extra || {};
-        const tag = ex.bbs_hidden ? '柏宝书隐藏标记' : (ex.type ? `type=${ex.type}` : '普通消息');
-        return `raw第${m.i + 1}条 role=${m.role} is_system=${m.isSys ? 1 : 0} ${tag}`;
-    };
-    // 1.7.9:归一化断点现场(把包裹压掉后,真正变的那条长什么样)
-    const dbgItemN = (list, kk) => {
         const m = list && list[kk];
         if (!m) return '';
         const ex = m.extra || {};
@@ -729,8 +725,8 @@ function runCheckup(chat) {
         headPrev: k < prev.length ? snippet(prev[k]?.text || '', 0).slice(0, 50) : '',
         headNowLong: k < now.length ? String(now[k].text || '').slice(0, 150).replace(/\s+/g, ' ') : '',
         headPrevLong: k < prev.length ? String(prev[k]?.text || '').slice(0, 150).replace(/\s+/g, ' ') : '',
-        itemNowN: dbgItemN(now, kN),
-        itemPrevN: dbgItemN(prev, kN),
+        itemNowN: dbgItem(now, kN),
+        itemPrevN: dbgItem(prev, kN),
         headNowN: kN < now.length ? String(now[kN].text || '').slice(0, 100).replace(/\s+/g, ' ') : '',
         headPrevN: kN < prev.length ? String(prev[kN]?.text || '').slice(0, 100).replace(/\s+/g, ' ') : '',
         structMap,
@@ -876,12 +872,12 @@ async function buildReport() {
         `最近一轮：挪了 ${STAT.moved} 条世界书，收尾 ${STAT.flattened} 条深度条目，向量召回 ${STAT.vectors ? '已挪' : '无/未挪'}，插件注入挪了 ${STAT.ext} 条，简报块挪尾 ${STAT.briefMoved} 条，最终提示词重排 ${STAT.briefTail} 条，贴楼静态槽挪前 ${STAT.stableFront} 条${STAT.stableFrontList.length ? `(${STAT.stableFrontList.map(k => k.replace('baibai_book_', 'bbs_')).join('、')})` : ''}`,
         `拦截器时注入槽：${STAT.preSlots || '无'}`,
         `拦截器轨迹（本次会话）：${STAT.trace.length ? STAT.trace.join('｜') : '无'}`,
-        `事件自检：模块启动=${STAT.bootAt}｜就绪=${STAT.readyAt || '未'}｜世界书加载事件 ${STAT.wiEvents} 次｜世界书激活 ${STAT.actEvents} 次｜提示词事件 ${STAT.promptEvents} 次（dryRun ${STAT.dryEvents || 0}｜副API ${STAT.subEvents || 0}｜有效 ${STAT.promptEvents - (STAT.dryEvents || 0) - (STAT.subEvents || 0)}）｜有效事件长度：${(STAT.lenTrace || []).join(',')}｜拦截器函数 ${typeof globalThis.cacheFriendly_interceptor === 'function' ? '在' : '丢'}｜拦截器调用 ${STAT.runs} 次｜缓存体检开关 ${on(settings().checkup)}`,
+        `事件自检：模块启动=${STAT.bootAt}｜就绪=${STAT.readyAt || '未'}｜世界书加载事件 ${STAT.wiEvents} 次｜世界书激活 ${STAT.actEvents} 次｜提示词事件 ${STAT.promptEvents} 次（dryRun ${STAT.dryEvents}｜副API ${STAT.subEvents}｜有效 ${STAT.promptEvents - STAT.dryEvents - STAT.subEvents}）｜有效事件长度：${STAT.lenTrace.join(',')}｜拦截器函数 ${typeof globalThis.cacheFriendly_interceptor === 'function' ? '在' : '丢'}｜拦截器调用 ${STAT.runs} 次｜缓存体检开关 ${on(settings().checkup)}`,
         `检测到在变、已挪走的插件注入：${(extVolatileSet() || []).join('、') || '无'}`,
         `柏宝书特判：历史摘要 ${s.baibaiHistory ? '变了就挪尾' : '保留顶部'}｜状态快照 / 向量召回 变了就挪尾｜历史摘要本轮在变：${BAIBAI_STAT.historyChanging ? '是' : '无/未检测'}`,
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `建议挪到聊天前的大世界书（内容几轮不变却贴楼、每轮白付全价）：${staticWIHint()}`,
-        `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了(下次检查会抢回)') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}${UP.replaced ? `｜被换掉过${UP.replaced}次,最近${UP.lastReplacedAt}` : ''}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${upHostNote(oai.custom_url)}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + '/' + maskPathBrief(x.split('/').slice(1).join('/'))).join(' ') || '无'}｜判定：${upJudge()}`,
+        `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了(下次检查会抢回)') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}${UP.replaced ? `｜被换掉过${UP.replaced}次,最近${UP.lastReplacedAt}` : ''}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${upHostNote(oai.custom_url)}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + '/' + maskPath(x.split('/').slice(1).join('/'), true)).join(' ') || '无'}｜判定：${upJudge()}`,
         `捕获明细：${UP.hist.length ? UP.hist.map(r => `${r.t} ${r.tag} ${r.n}条 前缀${r.pct === null ? '-' : r.pct + '%'} 读${r.read ?? '-'} 写${r.write ?? '-'}${r.usageSeen === '无' ? ' 无用量' : ''}${r.ty ? ` ty=${r.ty}` : ''}${r.mdl ? ` 请求模型:${r.mdl}` : ''}${r.meta && r.meta !== '同' ? ` 字段${r.meta}` : ''}${r.model ? ` 响应:${r.model}` : ''}${r.id3 ? ` ${r.id3}` : ''}${r.path ? ` ${r.path}` : ''}`).join('｜') : '无'}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
@@ -959,32 +955,19 @@ function isSubApiChat(chat) {
 
 function onPromptReady(data) {
     const s = settings();
-    STAT.promptEvents = (STAT.promptEvents || 0) + 1;
-    if (!data || data.dryRun) { STAT.dryEvents = (STAT.dryEvents || 0) + 1; return; }
+    STAT.promptEvents++;
+    if (!data || data.dryRun) { STAT.dryEvents++; return; }
     if (!Array.isArray(data.chat)) return;
     // 1.7.9:记录每个有效事件的提示词长度,一眼看出事件是主提示词还是别的东西
-    (STAT.lenTrace || (STAT.lenTrace = [])).push(data.chat.length);
+    STAT.lenTrace.push(data.chat.length);
     if (STAT.lenTrace.length > 12) STAT.lenTrace.shift();
     // 副API请求:不重排(会把简报挪到 CoT 锁后面、干扰柏宝书)、不体检(避免主/副交叉比较)
-    if (isSubApiChat(data.chat)) { STAT.subEvents = (STAT.subEvents || 0) + 1; return; }
+    if (isSubApiChat(data.chat)) { STAT.subEvents++; return; }
     // 1.7.5:柏宝书状态快照是 IN_CHAT 深度 1/2 的槽,1.20.1 的注入管线不把它放聊天末尾,
     // 改槽深度拦不住(它每轮 refreshInjection 还会写回)。这里在最终提示词数组上原地重排:
-    // 把以「记忆系统私密简报」开头的消息从原位 splice 到数组末尾。只重排数组元素顺序,
-    // 不换数组引用、不改任何一条的内容 —— 酒馆若发送同一引用,重排便生效。
-    STAT.briefTail = 0;
-    if (Array.isArray(data.chat) && data.chat.length > 1) {
-        const last = msgText(data.chat[data.chat.length - 1]) || '';
-        const stopAt = last.startsWith(BRIEF_HEAD) ? 1 : 0;
-        for (let i = data.chat.length - 1 - stopAt; i >= 0; i--) {
-            const t = msgText(data.chat[i]) || '';
-            if (t.startsWith(BRIEF_HEAD)) {
-                const [m] = data.chat.splice(i, 1);
-                data.chat.push(m);
-                STAT.briefTail++;
-            }
-        }
-        if (STAT.briefTail && s.log) console.log(`[Cache Friendly] 重排:${STAT.briefTail} 条简报块挪到提示词末尾`);
-    }
+    // 把以「记忆系统私密简报」开头的消息从原位 splice 到数组末尾。
+    STAT.briefTail = moveBriefToEnd(data.chat);
+    if (STAT.briefTail && s.log) console.log(`[Cache Friendly] 重排:${STAT.briefTail} 条简报块挪到提示词末尾`);
     try { runCheckup(data.chat); } catch (e) { console.warn('[Cache Friendly] checkup failed', e); }
     if (!s.claudeCache) return;
     const ctx = SillyTavern.getContext();
@@ -1053,19 +1036,10 @@ function addSettingsUi() {
       </div>
     </div>`;
     $('#extensions_settings2').append(html);
-    $('#cf_enabled').prop('checked', s.enabled).on('input', function () { settings().enabled = !!$(this).prop('checked'); saveSettingsDebounced(); });
-    $('#cf_strict').prop('checked', s.strictMacro).on('input', function () { settings().strictMacro = !!$(this).prop('checked'); saveSettingsDebounced(); });
-    $('#cf_depth').prop('checked', s.depthToEnd).on('input', function () { settings().depthToEnd = !!$(this).prop('checked'); saveSettingsDebounced(); });
-    $('#cf_vec').prop('checked', s.vectorsToEnd).on('input', function () { settings().vectorsToEnd = !!$(this).prop('checked'); saveSettingsDebounced(); });
-    $('#cf_ext').prop('checked', s.extToEnd).on('input', function () { settings().extToEnd = !!$(this).prop('checked'); saveSettingsDebounced(); });
-    $('#cf_stable_front').prop('checked', s.stableSlotsFront).on('input', function () { settings().stableSlotsFront = !!$(this).prop('checked'); saveSettingsDebounced(); });
-    $('#cf_baibai_history').prop('checked', s.baibaiHistory).on('input', function () { settings().baibaiHistory = !!$(this).prop('checked'); saveSettingsDebounced(); });
-    $('#cf_claude').prop('checked', s.claudeCache).on('input', function () { settings().claudeCache = !!$(this).prop('checked'); saveSettingsDebounced(); });
-    $('#cf_1h').prop('checked', s.cache1h).on('input', function () { settings().cache1h = !!$(this).prop('checked'); saveSettingsDebounced(); });
-    $('#cf_check').prop('checked', s.checkup).on('input', function () { settings().checkup = !!$(this).prop('checked'); saveSettingsDebounced(); });
-    $('#cf_check_toast').prop('checked', s.checkupToast).on('input', function () { settings().checkupToast = !!$(this).prop('checked'); saveSettingsDebounced(); });
+    // 12 个开关都是同一套「读当前值 → 勾了存回设置」,统一绑定
+    const bindCheck = (id, key) => { $(`#${id}`).prop('checked', s[key]).on('input', function () { settings()[key] = !!$(this).prop('checked'); saveSettingsDebounced(); }); };
+    [['cf_enabled', 'enabled'], ['cf_strict', 'strictMacro'], ['cf_depth', 'depthToEnd'], ['cf_vec', 'vectorsToEnd'], ['cf_ext', 'extToEnd'], ['cf_stable_front', 'stableSlotsFront'], ['cf_baibai_history', 'baibaiHistory'], ['cf_claude', 'claudeCache'], ['cf_1h', 'cache1h'], ['cf_check', 'checkup'], ['cf_check_toast', 'checkupToast'], ['cf_log', 'log']].forEach(([id, key]) => bindCheck(id, key));
     $('#cf_report').on('click', copyReport);
-    $('#cf_log').prop('checked', s.log).on('input', function () { settings().log = !!$(this).prop('checked'); saveSettingsDebounced(); });
 }
 
 jQuery(() => {
