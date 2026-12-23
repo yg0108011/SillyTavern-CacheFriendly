@@ -159,6 +159,7 @@ function extAtEnd(p) { return p.position === extension_prompt_types.IN_CHAT && N
 const WI_SIG = new Map();    // entryId -> 上一轮签名
 const WI_STATIC = new Map(); // entryId -> { name, len, rounds }
 const WI_SKIPPED = new Map(); // 1.7.13:entryId -> { len, why } 被宏等排除的大条目,报告里点名让人工判断
+const CW_TRACK = new Map();  // 1.7.14:customDepthWI 大槽逐轮跟踪 { len, vol, same, diffAt, last }
 const WI_MIN_LEN = 1500;
 
 function trackStaticWI() {
@@ -188,6 +189,24 @@ function trackStaticWI() {
     for (const key of Object.keys(extension_prompts)) {
         if (!/^customDepthWI/i.test(key)) continue;
         const text = String(extension_prompts[key]?.value || '');
+        // 1.7.14:大槽逐轮跟踪——内容变没变、有没有挥发性宏,报告里直接亮出来
+        if (text.length >= WI_MIN_LEN) {
+            const rec = CW_TRACK.get(key) || { len: text.length, vol: false, same: 0, diffAt: null, last: null };
+            rec.len = text.length;
+            rec.vol = hasMacro(text);
+            if (rec.last !== null) {
+                if (text === rec.last) rec.same++;
+                else {
+                    let d = 0;
+                    const a = rec.last, b = text;
+                    while (d < a.length && d < b.length && a[d] === b[d]) d++;
+                    rec.diffAt = d;
+                    rec.same = 0;
+                }
+            }
+            rec.last = text;
+            CW_TRACK.set(key, rec);
+        }
         if (text.length < WI_MIN_LEN) continue;
         if (hasMacro(text)) { WI_SKIPPED.set(key, { len: text.length, why: '含宏' }); continue; }
         const sig = `${text.length}:${text.slice(0, 100)}:${text.slice(-100)}`;
@@ -208,6 +227,8 @@ function staticWIHint() {
     const out = [...WI_STATIC.entries()].filter(([, v]) => v.rounds >= 2).map(([, v]) => `${v.name}(${v.len}字,已${v.rounds}轮不变)`);
     // 1.7.13:被宏排除的大槽也列出来,让人工判断是不是其实每轮不变(内容不变就该挪去角色定义前)
     for (const [name, v] of WI_SKIPPED) out.push(`${name}(${v.len}字,${v.why}自动判定跳过——请人工确认,每轮不变就挪「角色定义前」)`);
+    // 1.7.14:customDepthWI 大槽逐轮跟踪:变没变、变在哪,直接亮出来
+    for (const [name, v] of CW_TRACK) out.push(`${name}(${v.len}字,宏=${v.vol ? '有' : '无'},${v.same >= 1 ? `已${v.same}轮不变` : v.diffAt !== null ? `本轮与上轮不同@第${v.diffAt}字` : '首轮'})`);
     return out.length ? out.join('｜') : '无';
 }
 
@@ -219,6 +240,7 @@ const UP = {
     calls: 0, read: null, write: null, pct: null, changedAt: null, lastMsgs: null,
     hooked: false, stillHooked: false, wrapErr: '', ref: null,
     hosts: [], lastPath: '', seenPosts: [],
+    replaced: 0, lastReplacedAt: '',
 };
 
 function upstreamCompare(msgs) {
@@ -259,10 +281,19 @@ function maskPath(p) {
     const last = seg.slice(-1)[0] || '';
     return seg.length > 1 ? `…/${last}` : `/${last}`;
 }
+function maskPathBrief(p) {
+    if (!p) return '';
+    const seg = p.split('/').filter(Boolean);
+    const last = seg.slice(-1)[0] || '';
+    return seg.length > 2 ? `${seg.slice(0, 2).join('/')}/…/${last}` : seg.join('/');
+}
 
-function hookUpstreamProbe() {
-    if (typeof globalThis.fetch !== 'function') { UP.wrapErr = 'globalThis.fetch 不是函数'; return; }
-    const realFetch = globalThis.fetch;
+// 兼容 OpenAl 兼容接口(chat/completions、chat-completions 代理路径)、OpenAI Responses、Gemini 原生路径
+const UP_PATH = /(chat[-_]?completions|responses|generateContent)/i;
+
+function wrapFetch() {
+    if (typeof globalThis.fetch !== 'function') { UP.wrapErr = 'globalThis.fetch 不是函数'; return false; }
+    const realFetch = globalThis.fetch;   // 可能是真 fetch,也可能是别的插件的包装——接在后面就行,请求照样流经我们
     const wrapped = async function (input, init) {
         // 先记请求侧(失败也要留痕),再放行,最后读响应侧
         let url = '';
@@ -270,11 +301,10 @@ function hookUpstreamProbe() {
             url = String(typeof input === 'string' ? input : (input?.url || '')).split('?')[0];
             const method = String((init && init.method) || (typeof input !== 'string' ? input?.method : '') || 'GET').toUpperCase();
             if (method === 'POST' && url) {
-                const hostPath = `${url.split('/')[2] || ''}${url.split('/').slice(3).join('/')}`;
-                if (!UP.seenPosts.includes(hostPath) && UP.seenPosts.length < 8) UP.seenPosts.push(hostPath);
+                const hostPath = `${url.split('/')[2] || ''}/${url.split('/').slice(3).join('/')}`;
+                if (!UP.seenPosts.includes(hostPath) && UP.seenPosts.length < 12) UP.seenPosts.push(hostPath);
             }
-            if (/chat\/completions/i.test(url)) {
-                // 不再设主机白名单:安卓宿主/中转可能改走别的 host,凡 chat/completions 一律抓
+            if (UP_PATH.test(url)) {
                 const host = url.split('/')[2] || '';
                 if (!UP.hosts.includes(host) && UP.hosts.length < 6) UP.hosts.push(host);
                 UP.lastPath = maskHost(host) + maskPath(url.replace(/^https?:\/\/[^/]+/, ''));
@@ -307,7 +337,7 @@ function hookUpstreamProbe() {
         const res = await realFetch.apply(this, arguments);
         try {
             const url2 = String(typeof input === 'string' ? input : (input?.url || '')).split('?')[0];
-            if (!/chat\/completions/i.test(url2)) return res;
+            if (!UP_PATH.test(url2)) return res;
             // 流式(SSE)和非流式都能读到用量:先按整段JSON,不行就扫最后的 data: 行
             res.clone().text().then((t) => {
                 try { readUsage(JSON.parse(t)); } catch {
@@ -328,6 +358,25 @@ function hookUpstreamProbe() {
     UP.ref = wrapped;
     UP.hooked = true;
     globalThis.fetch = wrapped;
+    return true;
+}
+
+// 1.7.14:有的插件在启动后还会重挂 fetch(手里握着启动前保存的原始引用),
+// 直接把我们的包装挤出调用链。定时检查,被挤掉就再接回去(接到当前 fetch 后面)。
+function reassertProbe() {
+    try {
+        if (UP.hooked && globalThis.fetch !== UP.ref) {
+            wrapFetch();
+            UP.replaced++;
+            UP.lastReplacedAt = new Date().toTimeString().slice(0, 8);
+            if (settings().log) console.log(`[Cache Friendly] fetch 被别的插件换掉,已抢回(第${UP.replaced}次)`);
+        }
+    } catch { /* 抢回失败不影响业务 */ }
+}
+
+function hookUpstreamProbe() {
+    wrapFetch();
+    try { setInterval(reassertProbe, 2000); } catch { /* 定时器失败就算了,每轮体检时还会检查 */ }
 }
 
 function upJudge() {
@@ -493,6 +542,7 @@ function snippet(t, pos) {
 function runCheckup(chat) {
     const s = settings();
     if (!s.checkup) return;
+    reassertProbe();   // 1.7.14:每轮体检时顺手检查 fetch 包装还在不在
     const ctx = SillyTavern.getContext();
     const chatId = ctx.getCurrentChatId?.() ?? null;
     // 1.7.3:与酒馆 coreChat 同口径——隐藏楼(is_system)不发给模型,体检只比「真正会发出去的」消息。
@@ -688,7 +738,7 @@ async function buildReport() {
         `柏宝书特判：历史摘要 ${s.baibaiHistory ? '变了就挪尾' : '保留顶部'}｜状态快照 / 向量召回 变了就挪尾｜历史摘要本轮在变：${BAIBAI_STAT.historyChanging ? '是' : '无/未检测'}`,
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `建议挪到聊天前的大世界书（内容几轮不变却贴楼、每轮白付全价）：${staticWIHint()}`,
-        `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${(oai.custom_url || '') ? (UP.hosts.some(h => h === String(oai.custom_url).split('/')[2]) ? '｜与custom_url一致' : '｜与custom_url不同!') : ''}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + maskPath(x.split('/').slice(1).join('/'))).join(' ') || '无'}｜本轮实发前缀与上轮一致 ${UP.pct === null ? '首轮无对比' : UP.pct + '%' + (UP.changedAt ? `(从第${UP.changedAt}条变)` : '')}｜上游缓存 读取=${UP.read ?? '无字段'} 写入=${UP.write ?? '无字段'}｜判定：${upJudge()}`,
+        `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了(下次检查会抢回)') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}${UP.replaced ? `｜被换掉过${UP.replaced}次,最近${UP.lastReplacedAt}` : ''}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${(oai.custom_url || '') ? (UP.hosts.some(h => h === String(oai.custom_url).split('/')[2]) ? '｜与custom_url一致' : '｜与custom_url不同!') : ''}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + '/' + maskPathBrief(x.split('/').slice(1).join('/'))).join(' ') || '无'}｜本轮实发前缀与上轮一致 ${UP.pct === null ? '首轮无对比' : UP.pct + '%' + (UP.changedAt ? `(从第${UP.changedAt}条变)` : '')}｜上游缓存 读取=${UP.read ?? '无字段'} 写入=${UP.write ?? '无字段'}｜判定：${upJudge()}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
         ...(CHECK.dbg && CHECK.dbg.at ? [
