@@ -501,7 +501,7 @@ function hookUpstreamProbe() {
 // ── 1.7.21:保活续命 ─────────────────────────────────────────────
 // 谷歌隐式缓存 TTL 实测只有约4分钟,隔几分钟再聊前缀缓存就过期(全价重付)。
 // 开启后每3分钟把「上轮主聊天的稳定前缀」重发一次(max_tokens=1,其余字段照旧),
-// 让上游缓存条目续期。单次约¥0.01(前缀按缓存读价1/20计),半小时内没发消息自动关闭,
+// 让上游缓存条目续期。单次约¥0.01(前缀按缓存读价1/20计),1小时内没发消息自动关闭,
 // 人走了不继续烧钱。只对主聊天接口生效,不碰副API/摘要。
 const KA = { count: 0, lastAt: 0, lastRead: null, miss: 0, unknown: 0, lastDetail: '' };
 function sendKeepAlive() {
@@ -543,14 +543,14 @@ function keepAliveTick() {
     const s = settings();
     if (!s.keepAlive) return;
     const now = Date.now();
-    if (now - UP.lastUserAt >= 30 * 60 * 1000) {
-        // 半小时没发消息:自动关闭,防后台空烧钱
+    if (now - UP.lastUserAt >= 60 * 60 * 1000) {
+        // 1小时没发消息:自动关闭,防后台空烧钱
         settings().keepAlive = false;
         saveSettingsDebounced();
         const el = document.getElementById('cf_keepalive');
         if (el) el.checked = false;
-        if (typeof toastr !== 'undefined') toastr.info('半小时没发消息,保活续命已自动关闭(可再手动打开)', '缓存友好');
-        if (s.log) console.log('[Cache Friendly] 保活续命:半小时无消息,自动关闭');
+        if (typeof toastr !== 'undefined') toastr.info('1小时没发消息,保活续命已自动关闭(可再手动打开)', '缓存友好');
+        if (s.log) console.log('[Cache Friendly] 保活续命:1小时无消息,自动关闭');
         return;
     }
     // 1.7.23:空手(响应明说缓存读=0)3次自关——通道没给缓存,再发就是全价白烧;
@@ -1012,7 +1012,7 @@ async function buildReport() {
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `建议挪到聊天前的大世界书（内容几轮不变却贴楼、每轮白付全价）：${staticWIHint()}`,
         `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了(下次检查会抢回)') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}${UP.replaced ? `｜被换掉过${UP.replaced}次,最近${UP.lastReplacedAt}` : ''}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${upHostNote(oai.custom_url)}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + '/' + maskPath(x.split('/').slice(1).join('/'), true)).join(' ') || '无'}｜判定：${upJudge()}`,
-        `保活续命：${s.keepAlive ? `开｜已发 ${KA.count} 次｜上次 ${KA.lastAt ? new Date(KA.lastAt).toTimeString().slice(0, 8) : '-'}｜上次读 ${KA.lastRead ?? '-'}${KA.miss ? `(空手${KA.miss}/3次自关)` : ''}${KA.unknown ? `(无用量${KA.unknown}/6次自关)` : ''}｜每3分钟一次,半小时无消息自动关` : `关${(KA.miss || KA.unknown) ? `(空手${KA.miss}次/无用量${KA.unknown}次)` : ''}`}${KA.lastDetail ? `｜上次保活异常:${KA.lastDetail}` : ''}`,
+        `保活续命：${s.keepAlive ? `开｜已发 ${KA.count} 次｜上次 ${KA.lastAt ? new Date(KA.lastAt).toTimeString().slice(0, 8) : '-'}｜上次读 ${KA.lastRead ?? '-'}${KA.miss ? `(空手${KA.miss}/3次自关)` : ''}${KA.unknown ? `(无用量${KA.unknown}/6次自关)` : ''}｜每3分钟一次,1小时无消息自动关` : `关${(KA.miss || KA.unknown) ? `(空手${KA.miss}次/无用量${KA.unknown}次)` : ''}`}${KA.lastDetail ? `｜上次保活异常:${KA.lastDetail}` : ''}`,
         `捕获明细：${UP.hist.length ? UP.hist.map(r => `${r.t} ${r.tag} ${r.n}条 前缀${r.pct === null ? '-' : r.pct + '%'} 距上轮${fmtGap(r.gap)} 读${r.read ?? '-'} 写${r.write ?? '-'}${r.usageSeen === '无' ? ' 无用量' : ''}${r.ty ? ` ty=${r.ty}` : ''}${r.mdl ? ` 请求模型:${r.mdl}` : ''}${r.meta && r.meta !== '同' ? ` 字段${r.meta}` : ''}${r.model ? ` 响应:${r.model}` : ''}${r.id3 ? ` ${r.id3}` : ''}${r.path ? ` ${r.path}` : ''}`).join('｜') : '无'}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
@@ -1156,7 +1156,7 @@ function addSettingsUi() {
           <label class="checkbox_label"><input id="cf_stable_front" type="checkbox"> 贴楼静态槽挪前：连续2轮不变的深度0注入槽挪进主提示词</label>
           <small>酒馆把深度0的多条注入槽拼成一条尾消息（状态快照+时间锚点+口袋手机+新状态栏规则≈1.4万字），只有状态快照每轮在变，其余内容稳定却陪它每轮全价重付。开启后：连续2轮内容不变的贴楼槽（≥500字）自动挪进主提示词并入缓存前缀，每轮在变的状态快照留在末尾。前缀预计从71%提到约89%。柏宝书每轮会重置槽位，本插件每轮重新挪。</small>
           <label class="checkbox_label"><input id="cf_keepalive" type="checkbox"> 保活续命：每3分钟重发稳定前缀，让上游缓存不过期</label>
-          <small>谷歌隐式缓存约4分钟就过期。开启后，插件每3分钟把上一轮主聊天的「稳定前缀」原样重发一次（max_tokens=1），把上游缓存续上；你半小时内没发消息就自动关闭，防人走了还在烧钱。只对主聊天接口生效，不碰副API/摘要；生成中不会发，不会撞请求。注意：通道给缓存时每次≈¥0.01（缓存读价1/20），通道不给缓存时每次≈前缀全价（¥0.1+）；连续3次「缓存读=0」或6次读不到用量会自动关闭。</small>
+          <small>谷歌隐式缓存约4分钟就过期。开启后，插件每3分钟把上一轮主聊天的「稳定前缀」原样重发一次（max_tokens=1），把上游缓存续上；你1小时内没发消息就自动关闭，防人走了还在烧钱。只对主聊天接口生效，不碰副API/摘要；生成中不会发，不会撞请求。注意：通道给缓存时每次≈¥0.01（缓存读价1/20），通道不给缓存时每次≈前缀全价（¥0.1+）；连续3次「缓存读=0」或6次读不到用量会自动关闭。</small>
           <label class="checkbox_label"><input id="cf_claude" type="checkbox"> 自定义接口用 Claude 时自动开缓存</label>
           <small>"自定义（OpenAI 兼容）"连 Claude 模型时，自动打缓存标记（system + 聊天记录滚动缓存）。接口要认这个标记才生效；用"Claude"接口的请改 config.yaml。</small>
           <label class="checkbox_label"><input id="cf_1h" type="checkbox"> 用 1 小时缓存</label>
