@@ -237,12 +237,11 @@ function staticWIHint() {
 // 这里钩住发往 custom 接口的 fetch:记下每轮「实际发出去」的消息体和上游响应里的缓存用量,
 // 把「我们发的前缀没变」和「上游回 0 缓存」摆在一起,零缓存是谁的锅一目了然。
 const UP = {
-    calls: 0, read: null, write: null, pct: null, changedAt: null,
+    calls: 0, pct: null, changedAt: null,
     hooked: false, stillHooked: false, wrapErr: '', ref: null,
     hosts: [], lastPath: '', seenPosts: [],
     replaced: 0, lastReplacedAt: '',
-    hist: [],       // 1.7.16:最近10次捕获 {t,n,tag,pct,changedAt,read,write,model,id3,ty,mdl,meta}
-    lastRec: null,
+    hist: [],       // 1.7.17:最近10次捕获(闭包制用量归属)
     lastByTag: {},  // tag -> 上一次该类型请求的消息数组(主聊天跟主聊天比,手机跟手机比)
 };
 
@@ -309,18 +308,30 @@ function upMetaDiff(tag, sig) {
     return changed.length ? `变(${changed.slice(0, 4).join(',')})` : '同';
 }
 
-function readUsage(json) {
+// 1.7.17:用量归属改为闭包制——每条捕获记录各自填自己响应的用量。
+// 1.7.16 用「最后一条记录」接用量,主聊天(2-3分钟)和摘要子请求(几秒)并发时,
+// 子请求响应先回来、用量写错对象,DeepSeek 的读值串台到 argon 主聊天上。
+function fillUsage(rec, json) {
+    if (!rec) return;
     const u = json?.usage;
+    rec.usageSeen = u ? '有' : '无';
     if (!u) return;
-    const rec = UP.lastRec;
-    if (rec) {
-        if (rec.read == null) rec.read = u.prompt_cache_hit_tokens ?? u.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? null;
-        if (rec.write == null) rec.write = u.prompt_cache_write_tokens ?? u.prompt_tokens_details?.cache_creation_tokens ?? u.cache_creation_input_tokens ?? null;
-        if (!rec.model && typeof json.model === 'string') rec.model = json.model;
-        if (!rec.id3 && typeof json.id === 'string') rec.id3 = json.id.slice(0, 8);
+    if (rec.read == null) rec.read = u.prompt_cache_hit_tokens ?? u.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? null;
+    if (rec.write == null) rec.write = u.prompt_cache_write_tokens ?? u.prompt_tokens_details?.cache_creation_tokens ?? u.cache_creation_input_tokens ?? null;
+    if (!rec.model && typeof json.model === 'string') rec.model = json.model;
+    if (!rec.id3 && typeof json.id === 'string') rec.id3 = json.id.slice(0, 8);
+}
+function fillRecFromText(rec, t) {
+    try { fillUsage(rec, JSON.parse(t)); return; } catch { /* 不是整段JSON,扫SSE */ }
+    const lines = t.split('\n');
+    for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i];
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        try { fillUsage(rec, JSON.parse(payload)); return; } catch { /* 继续往前找 */ }
     }
-    if (UP.read == null) UP.read = u.prompt_cache_hit_tokens ?? u.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? null;
-    if (UP.write == null) UP.write = u.prompt_cache_write_tokens ?? u.prompt_tokens_details?.cache_creation_tokens ?? u.cache_creation_input_tokens ?? null;
+    rec.usageSeen = rec.usageSeen ?? '无';
 }
 
 // 报告里不出现完整接口地址(会贴到群里),主机只留头尾,路径只留末段。
@@ -361,8 +372,9 @@ function wrapFetch() {
     if (typeof globalThis.fetch !== 'function') { UP.wrapErr = 'globalThis.fetch 不是函数'; return false; }
     const realFetch = globalThis.fetch;   // 可能是真 fetch,也可能是别的插件的包装——接在后面就行,请求照样流经我们
     const wrapped = async function (input, init) {
-        // 先记请求侧(失败也要留痕),再放行,最后读响应侧
+        // 先记请求侧(失败也要留痕),再放行,最后读响应侧(用量写回本条记录自己的闭包,不串台)
         let url = '';
+        let myRec = null;
         try {
             url = String(typeof input === 'string' ? input : (input?.url || '')).split('?')[0];
             const method = String((init && init.method) || (typeof input !== 'string' ? input?.method : '') || 'GET').toUpperCase();
@@ -376,23 +388,22 @@ function wrapFetch() {
                 UP.lastPath = maskHost(host) + maskPath(url.replace(/^https?:\/\/[^/]+/, ''));
                 let body = init?.body;
                 if (typeof body !== 'string' && typeof input !== 'string') body = input?.body;   // fetch(Request) 时 body 在 Request 上
+                const pushRec = (data) => {
+                    const msgs = data?.messages;
+                    if (!Array.isArray(msgs) || !msgs.length) return;
+                    const tag = requestTag(msgs, data);
+                    upstreamCompare(msgs, tag);
+                    UP.calls++;
+                    const rec = { t: new Date().toTimeString().slice(0, 8), n: msgs.length, tag, pct: UP.pct, changedAt: UP.changedAt, read: null, write: null, usageSeen: '', model: '', id3: '', ty: String(data?.type ?? ''), mdl: String(data?.model ?? ''), meta: upMetaDiff(tag, upMetaSig(data)), path: maskPath(url.replace(/^https?:\/\/[^/]+/, '')) };
+                    myRec = rec;
+                    UP.hist.unshift(rec);
+                    while (UP.hist.length > 10) {
+                        const i = UP.hist.findIndex(r => r.tag === '其他');
+                        if (i > 0) UP.hist.splice(i, 1); else UP.hist.pop();
+                    }
+                };
                 if (typeof body === 'string') {
-                    try {
-                        const data = JSON.parse(body);
-                        const msgs = data?.messages;
-                        if (Array.isArray(msgs) && msgs.length) {
-                            const tag = requestTag(msgs, data);
-                            upstreamCompare(msgs, tag);
-                            UP.calls++; UP.read = null; UP.write = null;
-                            const rec = { t: new Date().toTimeString().slice(0, 8), n: msgs.length, tag, pct: UP.pct, changedAt: UP.changedAt, read: null, write: null, model: '', id3: '', ty: String(data?.type ?? ''), mdl: String(data?.model ?? ''), meta: upMetaDiff(tag, upMetaSig(data)) };
-                            UP.lastRec = rec;
-                            UP.hist.unshift(rec);
-                            while (UP.hist.length > 10) {
-                                const i = UP.hist.findIndex(r => r.tag === '其他');
-                                if (i > 0) UP.hist.splice(i, 1); else UP.hist.pop();
-                            }
-                        }
-                    } catch { /* 非JSON不管 */ }
+                    try { pushRec(JSON.parse(body)); } catch { /* 非JSON不管 */ }
                 } else if (body && typeof body.getReader === 'function') {
                     // body 是流:tee 出一份读,原流照发
                     try {
@@ -404,22 +415,7 @@ function wrapFetch() {
                             done = r.done;
                             if (r.value) chunks += new TextDecoder().decode(r.value);
                         }
-                        try {
-                            const data = JSON.parse(chunks);
-                            const msgs = data?.messages;
-                            if (Array.isArray(msgs) && msgs.length) {
-                                const tag = requestTag(msgs, data);
-                                upstreamCompare(msgs, tag);
-                                UP.calls++; UP.read = null; UP.write = null;
-                                const rec = { t: new Date().toTimeString().slice(0, 8), n: msgs.length, tag, pct: UP.pct, changedAt: UP.changedAt, read: null, write: null, model: '', id3: '', ty: String(data?.type ?? ''), mdl: String(data?.model ?? ''), meta: upMetaDiff(tag, upMetaSig(data)) };
-                                UP.lastRec = rec;
-                                UP.hist.unshift(rec);
-                                while (UP.hist.length > 10) {
-                                    const i = UP.hist.findIndex(r => r.tag === '其他');
-                                    if (i > 0) UP.hist.splice(i, 1); else UP.hist.pop();
-                                }
-                            }
-                        } catch { /* 读不了就算了 */ }
+                        try { pushRec(JSON.parse(chunks)); } catch { /* 读不了就算了 */ }
                     } catch { /* 观察失败不影响请求 */ }
                 }
             }
@@ -427,20 +423,9 @@ function wrapFetch() {
         const res = await realFetch.apply(this, arguments);
         try {
             const url2 = String(typeof input === 'string' ? input : (input?.url || '')).split('?')[0];
-            if (!UP_PATH.test(url2)) return res;
+            if (!UP_PATH.test(url2) || !myRec) return res;
             // 流式(SSE)和非流式都能读到用量:先按整段JSON,不行就扫最后的 data: 行
-            res.clone().text().then((t) => {
-                try { readUsage(JSON.parse(t)); } catch {
-                    const lines = t.split('\n');
-                    for (let i = lines.length - 1; i >= 0; i--) {
-                        const line = lines[i];
-                        if (!line.startsWith('data:')) continue;
-                        const payload = line.slice(5).trim();
-                        if (!payload || payload === '[DONE]') continue;
-                        try { readUsage(JSON.parse(payload)); return; } catch { /* 继续往前找 */ }
-                    }
-                }
-            }).catch(() => { /* 观察失败不影响请求 */ });
+            res.clone().text().then((t) => fillRecFromText(myRec, t)).catch(() => { /* 观察失败不影响请求 */ });
         } catch { /* 观察失败不影响请求 */ }
         return res;
     };
@@ -470,11 +455,13 @@ function hookUpstreamProbe() {
 }
 
 function upJudge() {
-    // 1.7.15:优先按主聊天判定——手机/摘要子请求的缓存跟主聊天不是一回事
-    const rec = UP.hist.find(r => r.tag === '主聊天') || UP.hist[0];
+    // 1.7.17:先要「用量已回到本条记录」的(闭包制,不会串台);其次任意主聊天记录;再其次最新一条
+    const withUsage = UP.hist.find(r => r.tag === '主聊天' && r.usageSeen);
+    const rec = withUsage || UP.hist.find(r => r.tag === '主聊天') || UP.hist[0];
     if (!rec) return '还没捕获到发往本接口的请求';
     if (rec.tag !== '主聊天') return `只捕获到「${rec.tag}」子请求,还没见到主聊天请求`;
-    if (rec.read == null) return '主聊天响应里没有缓存用量字段(中转没透传),拿账单对照';
+    if (rec.usageSeen === '无') return '主聊天响应里没有缓存用量字段(中转没透传),拿账单对照';
+    if (!rec.usageSeen) return '主聊天响应还没读全(流未结束或未捕获完整),继续聊几轮再看';
     if (rec.read > 0) return `上游给了缓存(读${rec.read}),命中正常`;
     if ((rec.pct ?? 0) >= 50) return '实发前缀一半以上没变,上游却 0 缓存 → 上游问题(节点轮换/中转改写),不是提示词的锅';
     return '本轮实发内容本身有变(见断点),0 缓存是提示词变化所致';
@@ -712,7 +699,8 @@ function runCheckup(chat) {
         headPrevN: kN < prev.length ? String(prev[kN]?.text || '').slice(0, 100).replace(/\s+/g, ' ') : '',
         structMap,
         // 1.7.16:贴楼槽位换位检测——深度0的注入槽(时间锚点/状态栏/口袋手机/简报)顺序轮次间会翻转,
-        // 一翻转前缀从那里就断了。逐轮记录每个槽在第几条,变了就亮出来。
+        // 一翻转前缀从那里就断了。1.7.17:按「距结尾的距离」记位置——对话尾部每轮新增消息会
+        // 推着绝对序号整体后移,按绝对序号报「换位」是误报(简报块永远在最后,序号却在涨)。
         slotMoves: (() => {
             const heads = [['时间锚点', '【时间锚点要求'], ['状态栏', '【状态栏开始】'], ['简报块', BRIEF_HEAD]];
             const ppKey = Object.keys(extension_prompts).find(k => /^pocket_phone_v1_memory_pp_.*_contact$/.test(k));
@@ -723,7 +711,7 @@ function runCheckup(chat) {
                 list.forEach((m, i) => {
                     const t = String(m.text || '');
                     for (const [name, head] of heads) {
-                        if (head && head.length >= 8 && t.startsWith(head)) pos[name] = (pos[name] || []).concat(i + 1);
+                        if (head && head.length >= 8 && t.startsWith(head)) pos[name] = (pos[name] || []).concat(list.length - i - 1);
                     }
                 });
                 return pos;
@@ -732,9 +720,9 @@ function runCheckup(chat) {
             const moves = [];
             for (const name of Object.keys(a)) {
                 const pa = a[name].join('+'), pb = (b[name] || []).join('+');
-                if (pb && pa !== pb) moves.push(`${name} 上轮#${pb}→本轮#${pa}`);
+                if (pb && pa !== pb) moves.push(`${name} 距尾${pb}→${pa}`);
             }
-            for (const name of Object.keys(b)) if (!a[name]) moves.push(`${name} 本轮没认出(上轮#${b[name].join('+')})`);
+            for (const name of Object.keys(b)) if (!a[name]) moves.push(`${name} 本轮没认出(上轮距尾${b[name].join('+')})`);
             return moves.length ? moves.join('｜') : '无换位';
         })(),
         hidden: hidden.length ? `剔除隐藏楼${hidden.length}条：raw第${hidden.map(h => h.i + 1).join(',')}条` : '无隐藏楼',
@@ -858,7 +846,7 @@ async function buildReport() {
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `建议挪到聊天前的大世界书（内容几轮不变却贴楼、每轮白付全价）：${staticWIHint()}`,
         `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了(下次检查会抢回)') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}${UP.replaced ? `｜被换掉过${UP.replaced}次,最近${UP.lastReplacedAt}` : ''}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${upHostNote(oai.custom_url)}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + '/' + maskPathBrief(x.split('/').slice(1).join('/'))).join(' ') || '无'}｜判定：${upJudge()}`,
-        `捕获明细：${UP.hist.length ? UP.hist.map(r => `${r.t} ${r.tag} ${r.n}条 前缀${r.pct === null ? '-' : r.pct + '%'} 读${r.read ?? '-'} 写${r.write ?? '-'}${r.ty ? ` ty=${r.ty}` : ''}${r.mdl ? ` 请求模型:${r.mdl}` : ''}${r.meta && r.meta !== '同' ? ` 字段${r.meta}` : ''}${r.model ? ` 响应:${r.model}` : ''}${r.id3 ? ` ${r.id3}` : ''}`).join('｜') : '无'}`,
+        `捕获明细：${UP.hist.length ? UP.hist.map(r => `${r.t} ${r.tag} ${r.n}条 前缀${r.pct === null ? '-' : r.pct + '%'} 读${r.read ?? '-'} 写${r.write ?? '-'}${r.usageSeen === '无' ? ' 无用量' : ''}${r.ty ? ` ty=${r.ty}` : ''}${r.mdl ? ` 请求模型:${r.mdl}` : ''}${r.meta && r.meta !== '同' ? ` 字段${r.meta}` : ''}${r.model ? ` 响应:${r.model}` : ''}${r.id3 ? ` ${r.id3}` : ''}${r.path ? ` ${r.path}` : ''}`).join('｜') : '无'}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
         ...(CHECK.dbg && CHECK.dbg.at ? [
