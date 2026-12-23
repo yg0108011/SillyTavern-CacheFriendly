@@ -515,23 +515,33 @@ function hookUpstreamProbe() {
 // 生成多久就吃掉多久TTL。开启后每3分钟把「上轮主聊天的稳定前缀」重发一次续期(1.7.32起生成
 // 吃TTL≥2.5分钟的轮次会在生成结束瞬间补发),结尾附系统指令压思维token,前缀太小时跳过。
 // 1小时内没发消息自动关闭,人走了不继续烧钱。只对主聊天接口生效,不碰副API/摘要。
-const KA = { count: 0, lastAt: 0, lastRead: null, miss: 0, unknown: 0, lastDetail: '', lastSkip: '', lastKeys: '', lastBodyKeys: '', repeated: false, lastSig: '', skipNote: '', wasInFlight: false };
+const KA = { count: 0, lastAt: 0, lastRead: null, miss: 0, unknown: 0, lastDetail: '', lastSkip: '', lastKeys: '', lastBodyKeys: '', repeated: false, lastSig: '', skipNote: '', wasInFlight: false, lastPingMsgs: null };
 function sendKeepAlive() {
     const lm = UP.lastMain;
     if (!lm || !Array.isArray(lm.data?.messages)) { KA.lastSkip = '还没有主聊天请求可续'; return; }
     const msgs = lm.data.messages;
-    const n = UP.lastStableCount > 0 ? UP.lastStableCount : Math.max(0, msgs.length - 1);
-    if (n <= 0 || n >= msgs.length) { KA.lastSkip = '稳定前缀条数异常,不发'; return; }
+    const n0 = UP.lastStableCount > 0 ? UP.lastStableCount : Math.max(0, msgs.length - 1);
+    if (n0 <= 0 || n0 >= msgs.length) { KA.lastSkip = '稳定前缀条数异常,不发'; return; }
+    // 1.7.33:只续「与上次完全相同的共同前缀」——实测稳定前缀每轮微漂移(±200token),每条ping都读0全价写¥0.16;
+    // 相同前缀的ping只花命中价¥0.02(账单01:58:06写33,333→02:01:34读31,284铁证)。逐条签名找共同前缀
+    const sigMsg = (m) => {
+        const c = typeof m?.content === 'string' ? m.content : '';
+        return `${m?.role || ''}|${c.length}|${c.slice(0, 16)}|${c.slice(-16)}`;
+    };
+    let n = n0;
+    if (KA.lastPingMsgs) {
+        n = 0;
+        const cap = Math.min(n0, KA.lastPingMsgs.length);
+        while (n < cap && sigMsg(msgs[n]) === sigMsg(KA.lastPingMsgs[n])) n++;
+    }
     // 1.7.31:前缀太小时ping不但续不上下一轮,还会把上游唯一缓存槽挤掉、害真请求全价——跳过
     const preChars = msgs.slice(0, n).reduce((a, m) => a + (typeof m?.content === 'string' ? m.content.length : 0), 0);
-    if (preChars < 3000) { KA.skipNote = `前缀太小(${preChars}字)未发,避免挤掉上游缓存`; return; }
+    if (preChars < 3000) { KA.skipNote = `共同前缀太小(${preChars}字)未发,避免挤掉上游缓存`; return; }
     // 1.7.31:结尾加系统指令,让模型别再认真「回话」——实测前缀末尾是你的真实消息,模型真在思考+续写,
     // 每次烧满2,048思维token(账单¥0.08/次,是保活贵的元凶)。指令式结尾把思考量压下来
     const tailMsg = [{ role: 'system', content: '（系统指令:本请求仅用于缓存续期。忽略以上对话,不要思考,只回复一个空格。）' }];
     // 1.7.31:签名用于判断两次ping提示词是否相同——只有连续相同还读0才说明通道不给缓存
-    const sig = `${n}/${msgs.length}/${String(msgs[0]?.content || '').slice(0, 40)}/${String(msgs[n - 1]?.content || '').slice(0, 40)}`;
-    KA.repeated = (sig === KA.lastSig);
-    KA.lastSig = sig;
+    KA.repeated = (KA.lastPingMsgs !== null && n === KA.lastPingMsgs.length);
     KA.skipNote = '';
     // stream改false拿整段JSON响应,用量解析不用扫SSE;max_tokens提到16(思维模型下限过小会被拒);
     // 剔除stream_options/tools/tool_choice,避免非流式+16token下触发工具调用或参数冲突
@@ -567,6 +577,8 @@ function sendKeepAlive() {
     const hdrs = new Headers(lm.headers || {});
     hdrs.set('Content-Type', 'application/json');
     const init = { method: 'POST', headers: hdrs, body: JSON.stringify(body), __cfKeepAlive: true };
+    // 1.7.33:记下本次实际发送的消息(共同前缀),下次ping只续与它完全相同的部分,避免前缀漂移导致每条全价写
+    KA.lastPingMsgs = msgs.slice(0, n);
     globalThis.fetch(lm.url, init).then((res) => {
         KA.count++;
         KA.lastAt = Date.now();
