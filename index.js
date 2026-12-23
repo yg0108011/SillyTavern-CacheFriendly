@@ -511,11 +511,11 @@ function hookUpstreamProbe() {
 }
 
 // ── 1.7.21:保活续命 ─────────────────────────────────────────────
-// 谷歌隐式缓存 TTL 实测只有约4分钟,隔几分钟再聊前缀缓存就过期(全价重付)。
-// 开启后每3分钟把「上轮主聊天的稳定前缀」重发一次(max_tokens=1,其余字段照旧),
-// 让上游缓存条目续期。单次约¥0.01(前缀按缓存读价1/20计),1小时内没发消息自动关闭,
-// 人走了不继续烧钱。只对主聊天接口生效,不碰副API/摘要。
-const KA = { count: 0, lastAt: 0, lastRead: null, miss: 0, unknown: 0, lastDetail: '', lastSkip: '', lastKeys: '', lastBodyKeys: '', repeated: false, lastSig: '', skipNote: '' };
+// 谷歌隐式缓存 TTL 实测只有约4分钟(从「请求发出后缓存写入那一刻」起算,不是从生成结束起算),
+// 生成多久就吃掉多久TTL。开启后每3分钟把「上轮主聊天的稳定前缀」重发一次续期(1.7.32起生成
+// 吃TTL≥2.5分钟的轮次会在生成结束瞬间补发),结尾附系统指令压思维token,前缀太小时跳过。
+// 1小时内没发消息自动关闭,人走了不继续烧钱。只对主聊天接口生效,不碰副API/摘要。
+const KA = { count: 0, lastAt: 0, lastRead: null, miss: 0, unknown: 0, lastDetail: '', lastSkip: '', lastKeys: '', lastBodyKeys: '', repeated: false, lastSig: '', skipNote: '', wasInFlight: false };
 function sendKeepAlive() {
     const lm = UP.lastMain;
     if (!lm || !Array.isArray(lm.data?.messages)) { KA.lastSkip = '还没有主聊天请求可续'; return; }
@@ -633,6 +633,17 @@ function keepAliveTick() {
         if (el) el.checked = false;
         if (typeof toastr !== 'undefined') toastr.warning('连续6次保活响应读不到用量,保活续命已自动关闭', '缓存友好');
         if (s.log) console.log('[Cache Friendly] 保活续命:连续6次无用量,自动关闭');
+        return;
+    }
+    // 1.7.32:生成刚结束且这轮生成吃掉了≥2.5分钟TTL(缓存只剩<1.5分钟)→立即补发续命,
+    // 别等3分钟节奏——不然缓存死在等待里,第一发又得全价重写(生成>4分钟的轮次救不了,但早写早续命)
+    const inFlight = (UP.mainInFlight || 0) > 0;
+    const justEnded = KA.wasInFlight && !inFlight;
+    KA.wasInFlight = inFlight;
+    if (justEnded && now - UP.lastUserAt >= 150000 && now - KA.lastAt >= 180000) {
+        KA.lastSkip = '生成刚结束,立即补发续命';
+        sendKeepAlive();
+        if (!KA.skipNote) KA.skipNote = '生成结束立即补发(生成吃了≥2.5分钟TTL)';
         return;
     }
     if (now - UP.lastUserAt < 180000) { KA.lastSkip = `上一轮真请求未满3分钟,缓存还活着(${Math.round((180000 - (now - UP.lastUserAt)) / 1000)}秒后可续)`; return; }
