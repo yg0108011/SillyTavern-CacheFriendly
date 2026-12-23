@@ -11,7 +11,7 @@ import { eventSource, event_types, saveSettingsDebounced, extension_prompts, ext
 import { extension_settings } from '../../../extensions.js';
 
 const KEY = 'cacheFriendly';
-const DEFAULTS = { enabled: true, strictMacro: false, depthToEnd: true, vectorsToEnd: true, extToEnd: true, claudeCache: true, cache1h: false, checkup: true, checkupToast: true, log: false, baibaiHistory: true };
+const DEFAULTS = { enabled: true, strictMacro: false, depthToEnd: true, vectorsToEnd: true, extToEnd: true, claudeCache: true, cache1h: false, checkup: true, checkupToast: true, log: false, baibaiHistory: true, stableSlotsFront: false };
 
 // world_info_position: before 0, after 1, ANTop 2, ANBottom 3, atDepth 4, EMTop 5, EMBottom 6, outlet 7
 const STATIC_POSITIONS = [0, 1, 5, 6];
@@ -494,6 +494,39 @@ function moveVolatileExt() {
     return moved;
 }
 
+// ── 1.7.18:贴楼静态槽挪前 ──────────────────────────────────────
+// 酒馆把 IN_CHAT 深度0 的多条注入槽拼成一条消息(实测:状态快照+时间锚点+口袋手机+新状态栏规则
+// ≈14,530字拼成一条)。只有状态快照每轮在变,其余几条内容稳定却陪着它每轮全价重付。
+// 这里逐槽记内容:连续2轮不变的贴楼槽(≥500字)改到 IN_PROMPT(主提示词区),并入前缀吃缓存;
+// 每轮在变的槽(状态快照)留在末尾。柏宝书每轮会重置槽位,本插件每轮重新挪。
+// 槽内容之后若又变了,计数器清零、位置保持 IN_PROMPT(新内容并入前缀,一轮后重新稳定)。
+const EXT_STABLE = new Map();   // key -> 连续不变的轮数
+function moveStableSlotsFront() {
+    const s = settings();
+    if (!s.stableSlotsFront) return { n: 0, names: [] };
+    const moved = [];
+    for (const key of Object.keys(extension_prompts)) {
+        if (/^(customWIOutlet|QUIET_PROMPT|__STORY_STRING__)/.test(key)) continue;
+        if (VECTOR_KEYS.includes(key)) continue;
+        if (BAIBAI_KEYS.has(key) && key !== 'baibai_book_time_tag') continue;   // 状态快照/历史摘要/召回每轮在变,留在末尾
+        if ((extVolatileSet() || []).includes(key)) continue;                  // 已知每轮变的
+        const p = extension_prompts[key];
+        if (!p || !p.value) continue;
+        if (p.position !== extension_prompt_types.IN_CHAT || Number(p.depth) !== 0) continue;
+        const val = String(p.value);
+        if (val.length < 500) continue;
+        const before = EXT_LAST.get(key);
+        EXT_LAST.set(key, val);
+        const rounds = (before !== undefined && before === val) ? (EXT_STABLE.get(key) || 0) + 1 : 0;
+        EXT_STABLE.set(key, rounds);
+        if (rounds >= 2) {
+            p.position = extension_prompt_types.IN_PROMPT;
+            moved.push(key);
+        }
+    }
+    return { n: moved.length, names: moved };
+}
+
 globalThis.cacheFriendly_interceptor = async function (chat) {
     const s = settings();
     // 1.7.6:记录拦截器执行轨迹——柏宝书副API也可能触发拦截器,挪了 0 条的原因要能看到
@@ -523,6 +556,9 @@ globalThis.cacheFriendly_interceptor = async function (chat) {
         .map(([k, p]) => `${k.replace('baibai_book_', 'bbs_')}@${p.depth}:${String(p.value).length}`)
         .join(' ');
     STAT.ext = s.extToEnd ? moveVolatileExt() : 0;
+    // 1.7.18:贴楼静态槽挪前——要在 moveVolatileExt 之后跑(它会把变了的槽标记进 volatile 名单)
+    const sf = moveStableSlotsFront();
+    STAT.stableFront = sf.n; STAT.stableFrontList = sf.names;
     try { trackStaticWI(); } catch (e) { console.warn('[Cache Friendly] trackStaticWI failed', e); }
     if (!s.vectorsToEnd) return;
     let moved = 0;
@@ -544,7 +580,7 @@ globalThis.cacheFriendly_interceptor = async function (chat) {
 // 掉下来时指出从哪儿开始变的，尽量认出是哪条世界书 / 角色卡哪一栏 / 向量召回。
 // 只在本地比，不发任何请求；只看文字，不看缓存标记。
 const CHECK = { chatId: null, prev: null, wiNow: [], wiPrev: [], history: [] };
-const STAT = { moved: 0, flattened: 0, vectors: 0, ext: 0, briefMoved: 0, briefTail: 0, preSlots: '', runs: 0, trace: [], bootAt: new Date().toLocaleTimeString(), readyAt: '', wiEvents: 0, actEvents: 0, promptEvents: 0 };   // 最近一轮挪了多少，给测试报告用
+const STAT = { moved: 0, flattened: 0, vectors: 0, ext: 0, briefMoved: 0, briefTail: 0, stableFront: 0, stableFrontList: [], preSlots: '', runs: 0, trace: [], bootAt: new Date().toLocaleTimeString(), readyAt: '', wiEvents: 0, actEvents: 0, promptEvents: 0 };   // 最近一轮挪了多少，给测试报告用
 
 function msgText(m) {
     if (!m) return '';
@@ -836,8 +872,8 @@ async function buildReport() {
         '【Cache Friendly 测试报告】',
         `插件 ${ver} ｜ 酒馆 ${st}`,
         `接口来源：${src} ｜ 模型：${model}`,
-        `开关：挪世界书 ${on(s.enabled)}｜带变量一律挪 ${on(s.strictMacro)}｜深度条目收尾 ${on(s.depthToEnd)}｜向量召回 ${on(s.vectorsToEnd)}｜插件注入 ${on(s.extToEnd)}｜自动Claude缓存 ${on(s.claudeCache)}｜1小时 ${on(s.cache1h)}｜柏宝书历史摘要挪尾 ${on(s.baibaiHistory)}`,
-        `最近一轮：挪了 ${STAT.moved} 条世界书，收尾 ${STAT.flattened} 条深度条目，向量召回 ${STAT.vectors ? '已挪' : '无/未挪'}，插件注入挪了 ${STAT.ext} 条，简报块挪尾 ${STAT.briefMoved} 条，最终提示词重排 ${STAT.briefTail} 条`,
+        `开关：挪世界书 ${on(s.enabled)}｜带变量一律挪 ${on(s.strictMacro)}｜深度条目收尾 ${on(s.depthToEnd)}｜向量召回 ${on(s.vectorsToEnd)}｜插件注入 ${on(s.extToEnd)}｜自动Claude缓存 ${on(s.claudeCache)}｜1小时 ${on(s.cache1h)}｜柏宝书历史摘要挪尾 ${on(s.baibaiHistory)}｜贴楼静态槽挪前 ${on(s.stableSlotsFront)}`,
+        `最近一轮：挪了 ${STAT.moved} 条世界书，收尾 ${STAT.flattened} 条深度条目，向量召回 ${STAT.vectors ? '已挪' : '无/未挪'}，插件注入挪了 ${STAT.ext} 条，简报块挪尾 ${STAT.briefMoved} 条，最终提示词重排 ${STAT.briefTail} 条，贴楼静态槽挪前 ${STAT.stableFront} 条${STAT.stableFrontList.length ? `(${STAT.stableFrontList.map(k => k.replace('baibai_book_', 'bbs_')).join('、')})` : ''}`,
         `拦截器时注入槽：${STAT.preSlots || '无'}`,
         `拦截器轨迹（本次会话）：${STAT.trace.length ? STAT.trace.join('｜') : '无'}`,
         `事件自检：模块启动=${STAT.bootAt}｜就绪=${STAT.readyAt || '未'}｜世界书加载事件 ${STAT.wiEvents} 次｜世界书激活 ${STAT.actEvents} 次｜提示词事件 ${STAT.promptEvents} 次（dryRun ${STAT.dryEvents || 0}｜副API ${STAT.subEvents || 0}｜有效 ${STAT.promptEvents - (STAT.dryEvents || 0) - (STAT.subEvents || 0)}）｜有效事件长度：${(STAT.lenTrace || []).join(',')}｜拦截器函数 ${typeof globalThis.cacheFriendly_interceptor === 'function' ? '在' : '丢'}｜拦截器调用 ${STAT.runs} 次｜缓存体检开关 ${on(settings().checkup)}`,
@@ -999,6 +1035,8 @@ function addSettingsUi() {
           <small>数据库 / 表格、总结、小白X、/inject 等插件塞进来的内容，检测到前后两轮真的变了，就从下一轮起挪到聊天末尾。不变的不动。</small>
           <label class="checkbox_label"><input id="cf_baibai_history" type="checkbox"> 柏宝书历史摘要：变了也挪到末尾</label>
           <small>柏宝书的记忆系统每轮把新增摘要塞在聊天顶部（D9999），它一变，后面整段聊天记录的缓存全部作废。挪到末尾能保住前缀缓存，代价只是旧剧情摘要排在最新对话之后（内容不变，仅语序变化）。柏宝书的状态快照、向量召回始终会挪。</small>
+          <label class="checkbox_label"><input id="cf_stable_front" type="checkbox"> 贴楼静态槽挪前：连续2轮不变的深度0注入槽挪进主提示词</label>
+          <small>酒馆把深度0的多条注入槽拼成一条尾消息（状态快照+时间锚点+口袋手机+新状态栏规则≈1.4万字），只有状态快照每轮在变，其余内容稳定却陪它每轮全价重付。开启后：连续2轮内容不变的贴楼槽（≥500字）自动挪进主提示词并入缓存前缀，每轮在变的状态快照留在末尾。前缀预计从71%提到约89%。柏宝书每轮会重置槽位，本插件每轮重新挪。</small>
           <label class="checkbox_label"><input id="cf_claude" type="checkbox"> 自定义接口用 Claude 时自动开缓存</label>
           <small>"自定义（OpenAI 兼容）"连 Claude 模型时，自动打缓存标记（system + 聊天记录滚动缓存）。接口要认这个标记才生效；用"Claude"接口的请改 config.yaml。</small>
           <label class="checkbox_label"><input id="cf_1h" type="checkbox"> 用 1 小时缓存</label>
@@ -1020,6 +1058,7 @@ function addSettingsUi() {
     $('#cf_depth').prop('checked', s.depthToEnd).on('input', function () { settings().depthToEnd = !!$(this).prop('checked'); saveSettingsDebounced(); });
     $('#cf_vec').prop('checked', s.vectorsToEnd).on('input', function () { settings().vectorsToEnd = !!$(this).prop('checked'); saveSettingsDebounced(); });
     $('#cf_ext').prop('checked', s.extToEnd).on('input', function () { settings().extToEnd = !!$(this).prop('checked'); saveSettingsDebounced(); });
+    $('#cf_stable_front').prop('checked', s.stableSlotsFront).on('input', function () { settings().stableSlotsFront = !!$(this).prop('checked'); saveSettingsDebounced(); });
     $('#cf_baibai_history').prop('checked', s.baibaiHistory).on('input', function () { settings().baibaiHistory = !!$(this).prop('checked'); saveSettingsDebounced(); });
     $('#cf_claude').prop('checked', s.claudeCache).on('input', function () { settings().claudeCache = !!$(this).prop('checked'); saveSettingsDebounced(); });
     $('#cf_1h').prop('checked', s.cache1h).on('input', function () { settings().cache1h = !!$(this).prop('checked'); saveSettingsDebounced(); });
