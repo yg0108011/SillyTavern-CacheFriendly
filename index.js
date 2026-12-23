@@ -529,7 +529,12 @@ function sendKeepAlive() {
     const body = Object.assign({}, lm.data, { messages: msgs.slice(0, n).concat(tailMsg), max_tokens: 16, stream: false });
     delete body.stream_options; delete body.tools; delete body.tool_choice;
     // 1.7.24:带上原始请求的 headers(可能含鉴权),只覆盖 Content-Type——无头重发会被网关拒收
-    const init = { method: 'POST', headers: Object.assign({}, lm.headers || {}, { 'Content-Type': 'application/json' }), body: JSON.stringify(body), __cfKeepAlive: true };
+    // 1.7.28:必须用 Headers.set 替换(大小写不敏感)。之前 Object.assign 把原请求的小写 content-type
+    // 和大写 Content-Type 都留了下来,fetch 会合并成 "application/json, application/json",
+    // express 解析不出 body → 酒馆服务端走到「不支持的接口类型」分支 → 400 {"error":true}(已读源码+本地实测确认)
+    const hdrs = new Headers(lm.headers || {});
+    hdrs.set('Content-Type', 'application/json');
+    const init = { method: 'POST', headers: hdrs, body: JSON.stringify(body), __cfKeepAlive: true };
     globalThis.fetch(lm.url, init).then((res) => {
         KA.count++;
         KA.lastAt = Date.now();
