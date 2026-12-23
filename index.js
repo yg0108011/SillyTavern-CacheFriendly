@@ -244,6 +244,7 @@ const UP = {
     replaced: 0, lastReplacedAt: '',
     hist: [],       // 1.7.17:最近10次捕获(闭包制用量归属)
     lastByTag: {},  // tag -> 上一次该类型请求的消息数组(主聊天跟主聊天比,手机跟手机比)
+    lastAt: {},     // 1.7.20:tag -> 上一次捕获时间戳(算距上轮间隔,TTL 诊断)
 };
 
 // 两个字符串从开头数起相同的字符数(上游比对、体检、归一化共用)
@@ -352,6 +353,12 @@ function maskPath(p, brief) {
     if (brief) return seg.length > 2 ? `${seg.slice(0, 2).join('/')}/…/${last}` : seg.join('/');
     return seg.length > 1 ? `…/${last}` : `/${last}`;
 }
+function fmtGap(sec) {
+    if (sec == null) return '首轮';
+    if (sec < 60) return `${sec}秒`;
+    const m = Math.floor(sec / 60), s = sec % 60;
+    return s ? `${m}分${s}秒` : `${m}分`;
+}
 
 // 1.7.16:页面请求走酒馆本地代理路由(/api/backends/…),主机=页面宿主是正常架构,
 // 之前拿它跟 custom_url 比、报「与custom_url不同!」是误报。这里改成说人话。
@@ -372,6 +379,10 @@ function wrapFetch() {
     if (typeof globalThis.fetch !== 'function') { UP.wrapErr = 'globalThis.fetch 不是函数'; return false; }
     const realFetch = globalThis.fetch;   // 可能是真 fetch,也可能是别的插件的包装——接在后面就行,请求照样流经我们
     const wrapped = async function (input, init) {
+        // 1.7.20:被别的插件换掉后,旧包装可能仍留在调用链里(新包装→对方→旧包装→真fetch),
+        // 同一请求会被记两遍,第二遍永远显示「前缀100%」(它比的是自己刚存下的副本)。
+        // 旧包装发现自己已不是最外层时,只透传不记录,消除重复行。
+        if (globalThis.fetch !== wrapped) return realFetch.apply(this, arguments);
         // 先记请求侧(失败也要留痕),再放行,最后读响应侧(用量写回本条记录自己的闭包,不串台)
         let url = '';
         let myRec = null;
@@ -394,7 +405,11 @@ function wrapFetch() {
                     const tag = requestTag(msgs, data);
                     upstreamCompare(msgs, tag);
                     UP.calls++;
-                    const rec = { t: new Date().toTimeString().slice(0, 8), n: msgs.length, tag, pct: UP.pct, changedAt: UP.changedAt, read: null, write: null, usageSeen: '', model: '', id3: '', ty: String(data?.type ?? ''), mdl: String(data?.model ?? ''), meta: upMetaDiff(tag, upMetaSig(data)), path: maskPath(url.replace(/^https?:\/\/[^/]+/, '')) };
+                    // 1.7.20:记下距上轮同类型请求的间隔——隐式缓存 TTL 只有约4分钟,隔久了 0 缓存属正常过期
+                    const t0 = Date.now();
+                    const gap = UP.lastAt[tag] ? Math.round((t0 - UP.lastAt[tag]) / 1000) : null;
+                    UP.lastAt[tag] = t0;
+                    const rec = { t: new Date().toTimeString().slice(0, 8), n: msgs.length, tag, gap, pct: UP.pct, changedAt: UP.changedAt, read: null, write: null, usageSeen: '', model: '', id3: '', ty: String(data?.type ?? ''), mdl: String(data?.model ?? ''), meta: upMetaDiff(tag, upMetaSig(data)), path: maskPath(url.replace(/^https?:\/\/[^/]+/, '')) };
                     myRec = rec;
                     UP.hist.unshift(rec);
                     while (UP.hist.length > 10) {
@@ -463,6 +478,9 @@ function upJudge() {
     if (rec.usageSeen === '无') return '主聊天响应里没有缓存用量字段(中转没透传),拿账单对照';
     if (!rec.usageSeen) return '主聊天响应还没读全(流未结束或未捕获完整),继续聊几轮再看';
     if (rec.read > 0) return `上游给了缓存(读${rec.read}),命中正常`;
+    // 1.7.20:0 缓存时先看距上轮多久——隐式缓存 TTL 实测只有约4分钟(≤3.5分钟全命中、≥4分钟全零),
+    // 隔久了过期是正常的,不能怪上游节点。
+    if (rec.gap != null && rec.gap >= 240) return `0缓存属正常过期:距上轮同类型请求 ${fmtGap(rec.gap)},超过隐式缓存TTL(实测≈4分钟)。想保缓存就4分钟内连聊,或问中转是否支持显式缓存(cachedContent)`;
     if ((rec.pct ?? 0) >= 50) return '实发前缀一半以上没变,上游却 0 缓存 → 上游问题(节点轮换/中转改写),不是提示词的锅';
     return '本轮实发内容本身有变(见断点),0 缓存是提示词变化所致';
 }
@@ -878,7 +896,7 @@ async function buildReport() {
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `建议挪到聊天前的大世界书（内容几轮不变却贴楼、每轮白付全价）：${staticWIHint()}`,
         `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了(下次检查会抢回)') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}${UP.replaced ? `｜被换掉过${UP.replaced}次,最近${UP.lastReplacedAt}` : ''}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${upHostNote(oai.custom_url)}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + '/' + maskPath(x.split('/').slice(1).join('/'), true)).join(' ') || '无'}｜判定：${upJudge()}`,
-        `捕获明细：${UP.hist.length ? UP.hist.map(r => `${r.t} ${r.tag} ${r.n}条 前缀${r.pct === null ? '-' : r.pct + '%'} 读${r.read ?? '-'} 写${r.write ?? '-'}${r.usageSeen === '无' ? ' 无用量' : ''}${r.ty ? ` ty=${r.ty}` : ''}${r.mdl ? ` 请求模型:${r.mdl}` : ''}${r.meta && r.meta !== '同' ? ` 字段${r.meta}` : ''}${r.model ? ` 响应:${r.model}` : ''}${r.id3 ? ` ${r.id3}` : ''}${r.path ? ` ${r.path}` : ''}`).join('｜') : '无'}`,
+        `捕获明细：${UP.hist.length ? UP.hist.map(r => `${r.t} ${r.tag} ${r.n}条 前缀${r.pct === null ? '-' : r.pct + '%'} 距上轮${fmtGap(r.gap)} 读${r.read ?? '-'} 写${r.write ?? '-'}${r.usageSeen === '无' ? ' 无用量' : ''}${r.ty ? ` ty=${r.ty}` : ''}${r.mdl ? ` 请求模型:${r.mdl}` : ''}${r.meta && r.meta !== '同' ? ` 字段${r.meta}` : ''}${r.model ? ` 响应:${r.model}` : ''}${r.id3 ? ` ${r.id3}` : ''}${r.path ? ` ${r.path}` : ''}`).join('｜') : '无'}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
         ...(CHECK.dbg && CHECK.dbg.at ? [
