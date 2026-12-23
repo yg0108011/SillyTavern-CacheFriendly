@@ -11,7 +11,7 @@ import { eventSource, event_types, saveSettingsDebounced, extension_prompts, ext
 import { extension_settings } from '../../../extensions.js';
 
 const KEY = 'cacheFriendly';
-const DEFAULTS = { enabled: true, strictMacro: false, depthToEnd: true, vectorsToEnd: true, extToEnd: true, claudeCache: true, cache1h: false, checkup: true, checkupToast: true, log: false, baibaiHistory: true, stableSlotsFront: false };
+const DEFAULTS = { enabled: true, strictMacro: false, depthToEnd: true, vectorsToEnd: true, extToEnd: true, claudeCache: true, cache1h: false, checkup: true, checkupToast: true, log: false, baibaiHistory: true, stableSlotsFront: false, keepAlive: false };
 
 // world_info_position: before 0, after 1, ANTop 2, ANBottom 3, atDepth 4, EMTop 5, EMBottom 6, outlet 7
 const STATIC_POSITIONS = [0, 1, 5, 6];
@@ -245,6 +245,7 @@ const UP = {
     hist: [],       // 1.7.17:最近10次捕获(闭包制用量归属)
     lastByTag: {},  // tag -> 上一次该类型请求的消息数组(主聊天跟主聊天比,手机跟手机比)
     lastAt: {},     // 1.7.20:tag -> 上一次捕获时间戳(算距上轮间隔,TTL 诊断)
+    mainInFlight: 0, lastMain: null, lastStableCount: 0, lastUserAt: Date.now(),   // 1.7.21:保活续命用
 };
 
 // 两个字符串从开头数起相同的字符数(上游比对、体检、归一化共用)
@@ -383,6 +384,8 @@ function wrapFetch() {
         // 同一请求会被记两遍,第二遍永远显示「前缀100%」(它比的是自己刚存下的副本)。
         // 旧包装发现自己已不是最外层时,只透传不记录,消除重复行。
         if (globalThis.fetch !== wrapped) return realFetch.apply(this, arguments);
+        // 1.7.21:保活续命请求(插件自己发的)不记录、不参与比对,原样放行
+        if (init && init.__cfKeepAlive) return realFetch.apply(this, arguments);
         // 先记请求侧(失败也要留痕),再放行,最后读响应侧(用量写回本条记录自己的闭包,不串台)
         let url = '';
         let myRec = null;
@@ -411,6 +414,13 @@ function wrapFetch() {
                     UP.lastAt[tag] = t0;
                     const rec = { t: new Date().toTimeString().slice(0, 8), n: msgs.length, tag, gap, pct: UP.pct, changedAt: UP.changedAt, read: null, write: null, usageSeen: '', model: '', id3: '', ty: String(data?.type ?? ''), mdl: String(data?.model ?? ''), meta: upMetaDiff(tag, upMetaSig(data)), path: maskPath(url.replace(/^https?:\/\/[^/]+/, '')) };
                     myRec = rec;
+                    if (tag === '主聊天') {
+                        // 1.7.21:保活续命的数据来源——最后一轮主聊天的消息体+稳定前缀长度
+                        UP.mainInFlight = (UP.mainInFlight || 0) + 1;
+                        UP.lastUserAt = t0;
+                        UP.lastMain = { url, data };
+                        UP.lastStableCount = UP.changedAt ? UP.changedAt - 1 : Math.max(0, msgs.length - 1);
+                    }
                     UP.hist.unshift(rec);
                     while (UP.hist.length > 10) {
                         const i = UP.hist.findIndex(r => r.tag === '其他');
@@ -440,7 +450,8 @@ function wrapFetch() {
             const url2 = String(typeof input === 'string' ? input : (input?.url || '')).split('?')[0];
             if (!UP_PATH.test(url2) || !myRec) return res;
             // 流式(SSE)和非流式都能读到用量:先按整段JSON,不行就扫最后的 data: 行
-            res.clone().text().then((t) => fillRecFromText(myRec, t)).catch(() => { /* 观察失败不影响请求 */ });
+            res.clone().text().then((t) => fillRecFromText(myRec, t)).catch(() => { /* 观察失败不影响请求 */ })
+                .finally(() => { if (myRec && myRec.tag === '主聊天') UP.mainInFlight = Math.max(0, (UP.mainInFlight || 0) - 1); });
         } catch { /* 观察失败不影响请求 */ }
         return res;
     };
@@ -467,6 +478,55 @@ function reassertProbe() {
 function hookUpstreamProbe() {
     wrapFetch();
     try { setInterval(reassertProbe, 2000); } catch { /* 定时器失败就算了,每轮体检时还会检查 */ }
+    try { setInterval(keepAliveTick, 30000); } catch { /* 保活检查装不上就算了 */ }
+}
+
+// ── 1.7.21:保活续命 ─────────────────────────────────────────────
+// 谷歌隐式缓存 TTL 实测只有约4分钟,隔几分钟再聊前缀缓存就过期(全价重付)。
+// 开启后每3分钟把「上轮主聊天的稳定前缀」重发一次(max_tokens=1,其余字段照旧),
+// 让上游缓存条目续期。单次约¥0.01(前缀按缓存读价1/20计),半小时内没发消息自动关闭,
+// 人走了不继续烧钱。只对主聊天接口生效,不碰副API/摘要。
+const KA = { count: 0, lastAt: 0, lastRead: null };
+function sendKeepAlive() {
+    const lm = UP.lastMain;
+    if (!lm || !Array.isArray(lm.data?.messages)) return;
+    const msgs = lm.data.messages;
+    const n = UP.lastStableCount > 0 ? UP.lastStableCount : Math.max(0, msgs.length - 1);
+    if (n <= 0 || n >= msgs.length) return;
+    const body = Object.assign({}, lm.data, { messages: msgs.slice(0, n).concat({ role: 'user', content: '…' }), max_tokens: 1 });
+    const init = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), __cfKeepAlive: true };
+    globalThis.fetch(lm.url, init).then((res) => {
+        KA.count++;
+        KA.lastAt = Date.now();
+        if (res && res.ok) {
+            res.text().then((t) => {
+                const tmp = { read: null };
+                fillRecFromText(tmp, t);
+                KA.lastRead = tmp.read;
+            }).catch(() => { KA.lastRead = null; });
+        } else {
+            KA.lastRead = null;
+        }
+    }).catch(() => { /* 保活失败不影响业务 */ });
+}
+function keepAliveTick() {
+    const s = settings();
+    if (!s.keepAlive) return;
+    const now = Date.now();
+    if (now - UP.lastUserAt >= 30 * 60 * 1000) {
+        // 半小时没发消息:自动关闭,防后台空烧钱
+        settings().keepAlive = false;
+        saveSettingsDebounced();
+        const el = document.getElementById('cf_keepalive');
+        if (el) el.checked = false;
+        if (typeof toastr !== 'undefined') toastr.info('半小时没发消息,保活续命已自动关闭(可再手动打开)', '缓存友好');
+        if (s.log) console.log('[Cache Friendly] 保活续命:半小时无消息,自动关闭');
+        return;
+    }
+    if (now - UP.lastUserAt < 180000) return;   // 上一轮真请求未满3分钟,缓存还活着
+    if ((UP.mainInFlight || 0) > 0) return;    // 生成中,别撞请求
+    if (now - KA.lastAt < 180000) return;      // 上次续命未满3分钟
+    sendKeepAlive();
 }
 
 function upJudge() {
@@ -886,7 +946,7 @@ async function buildReport() {
         '【Cache Friendly 测试报告】',
         `插件 ${ver} ｜ 酒馆 ${st}`,
         `接口来源：${src} ｜ 模型：${model}`,
-        `开关：挪世界书 ${on(s.enabled)}｜带变量一律挪 ${on(s.strictMacro)}｜深度条目收尾 ${on(s.depthToEnd)}｜向量召回 ${on(s.vectorsToEnd)}｜插件注入 ${on(s.extToEnd)}｜自动Claude缓存 ${on(s.claudeCache)}｜1小时 ${on(s.cache1h)}｜柏宝书历史摘要挪尾 ${on(s.baibaiHistory)}｜贴楼静态槽挪前 ${on(s.stableSlotsFront)}`,
+        `开关：挪世界书 ${on(s.enabled)}｜带变量一律挪 ${on(s.strictMacro)}｜深度条目收尾 ${on(s.depthToEnd)}｜向量召回 ${on(s.vectorsToEnd)}｜插件注入 ${on(s.extToEnd)}｜自动Claude缓存 ${on(s.claudeCache)}｜1小时 ${on(s.cache1h)}｜柏宝书历史摘要挪尾 ${on(s.baibaiHistory)}｜贴楼静态槽挪前 ${on(s.stableSlotsFront)}｜保活续命 ${on(s.keepAlive)}`,
         `最近一轮：挪了 ${STAT.moved} 条世界书，收尾 ${STAT.flattened} 条深度条目，向量召回 ${STAT.vectors ? '已挪' : '无/未挪'}，插件注入挪了 ${STAT.ext} 条，简报块挪尾 ${STAT.briefMoved} 条，最终提示词重排 ${STAT.briefTail} 条，贴楼静态槽挪前 ${STAT.stableFront} 条${STAT.stableFrontList.length ? `(${STAT.stableFrontList.map(k => k.replace('baibai_book_', 'bbs_')).join('、')})` : ''}`,
         `拦截器时注入槽：${STAT.preSlots || '无'}`,
         `拦截器轨迹（本次会话）：${STAT.trace.length ? STAT.trace.join('｜') : '无'}`,
@@ -896,6 +956,7 @@ async function buildReport() {
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `建议挪到聊天前的大世界书（内容几轮不变却贴楼、每轮白付全价）：${staticWIHint()}`,
         `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了(下次检查会抢回)') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}${UP.replaced ? `｜被换掉过${UP.replaced}次,最近${UP.lastReplacedAt}` : ''}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${upHostNote(oai.custom_url)}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + '/' + maskPath(x.split('/').slice(1).join('/'), true)).join(' ') || '无'}｜判定：${upJudge()}`,
+        `保活续命：${s.keepAlive ? `开｜已发 ${KA.count} 次｜上次 ${KA.lastAt ? new Date(KA.lastAt).toTimeString().slice(0, 8) : '-'}｜上次读 ${KA.lastRead ?? '-'}｜每3分钟一次(≈¥0.01/次),半小时无消息自动关` : '关'}`,
         `捕获明细：${UP.hist.length ? UP.hist.map(r => `${r.t} ${r.tag} ${r.n}条 前缀${r.pct === null ? '-' : r.pct + '%'} 距上轮${fmtGap(r.gap)} 读${r.read ?? '-'} 写${r.write ?? '-'}${r.usageSeen === '无' ? ' 无用量' : ''}${r.ty ? ` ty=${r.ty}` : ''}${r.mdl ? ` 请求模型:${r.mdl}` : ''}${r.meta && r.meta !== '同' ? ` 字段${r.meta}` : ''}${r.model ? ` 响应:${r.model}` : ''}${r.id3 ? ` ${r.id3}` : ''}${r.path ? ` ${r.path}` : ''}`).join('｜') : '无'}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
@@ -1038,6 +1099,8 @@ function addSettingsUi() {
           <small>柏宝书的记忆系统每轮把新增摘要塞在聊天顶部（D9999），它一变，后面整段聊天记录的缓存全部作废。挪到末尾能保住前缀缓存，代价只是旧剧情摘要排在最新对话之后（内容不变，仅语序变化）。柏宝书的状态快照、向量召回始终会挪。</small>
           <label class="checkbox_label"><input id="cf_stable_front" type="checkbox"> 贴楼静态槽挪前：连续2轮不变的深度0注入槽挪进主提示词</label>
           <small>酒馆把深度0的多条注入槽拼成一条尾消息（状态快照+时间锚点+口袋手机+新状态栏规则≈1.4万字），只有状态快照每轮在变，其余内容稳定却陪它每轮全价重付。开启后：连续2轮内容不变的贴楼槽（≥500字）自动挪进主提示词并入缓存前缀，每轮在变的状态快照留在末尾。前缀预计从71%提到约89%。柏宝书每轮会重置槽位，本插件每轮重新挪。</small>
+          <label class="checkbox_label"><input id="cf_keepalive" type="checkbox"> 保活续命：每3分钟重发稳定前缀，让上游缓存不过期</label>
+          <small>谷歌隐式缓存约4分钟就过期。开启后，插件每3分钟把上一轮主聊天的「稳定前缀」原样重发一次（max_tokens=1，约¥0.01/次，走缓存读价1/20），把上游缓存续上；你半小时内没发消息就自动关闭，防人走了还在烧钱。只对主聊天接口生效，不碰副API/摘要。生成中不会发，不会撞请求。</small>
           <label class="checkbox_label"><input id="cf_claude" type="checkbox"> 自定义接口用 Claude 时自动开缓存</label>
           <small>"自定义（OpenAI 兼容）"连 Claude 模型时，自动打缓存标记（system + 聊天记录滚动缓存）。接口要认这个标记才生效；用"Claude"接口的请改 config.yaml。</small>
           <label class="checkbox_label"><input id="cf_1h" type="checkbox"> 用 1 小时缓存</label>
@@ -1056,7 +1119,7 @@ function addSettingsUi() {
     $('#extensions_settings2').append(html);
     // 12 个开关都是同一套「读当前值 → 勾了存回设置」,统一绑定
     const bindCheck = (id, key) => { $(`#${id}`).prop('checked', s[key]).on('input', function () { settings()[key] = !!$(this).prop('checked'); saveSettingsDebounced(); }); };
-    [['cf_enabled', 'enabled'], ['cf_strict', 'strictMacro'], ['cf_depth', 'depthToEnd'], ['cf_vec', 'vectorsToEnd'], ['cf_ext', 'extToEnd'], ['cf_stable_front', 'stableSlotsFront'], ['cf_baibai_history', 'baibaiHistory'], ['cf_claude', 'claudeCache'], ['cf_1h', 'cache1h'], ['cf_check', 'checkup'], ['cf_check_toast', 'checkupToast'], ['cf_log', 'log']].forEach(([id, key]) => bindCheck(id, key));
+    [['cf_enabled', 'enabled'], ['cf_strict', 'strictMacro'], ['cf_depth', 'depthToEnd'], ['cf_vec', 'vectorsToEnd'], ['cf_ext', 'extToEnd'], ['cf_stable_front', 'stableSlotsFront'], ['cf_keepalive', 'keepAlive'], ['cf_baibai_history', 'baibaiHistory'], ['cf_claude', 'claudeCache'], ['cf_1h', 'cache1h'], ['cf_check', 'checkup'], ['cf_check_toast', 'checkupToast'], ['cf_log', 'log']].forEach(([id, key]) => bindCheck(id, key));
     $('#cf_report').on('click', copyReport);
 }
 
@@ -1068,5 +1131,5 @@ jQuery(() => {
     eventSource.on(event_types.WORLDINFO_ENTRIES_LOADED, onEntriesLoaded);
     eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
     eventSource.on(event_types.WORLD_INFO_ACTIVATED, onWorldInfoActivated);
-    eventSource.on(event_types.CHAT_CHANGED, () => { LAST.clear(); EXT_LAST.clear(); WI_SIG.clear(); WI_STATIC.clear(); });
+    eventSource.on(event_types.CHAT_CHANGED, () => { LAST.clear(); EXT_LAST.clear(); WI_SIG.clear(); WI_STATIC.clear(); UP.lastMain = null; UP.lastStableCount = 0; });
 });
