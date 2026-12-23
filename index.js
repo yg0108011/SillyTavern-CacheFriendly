@@ -237,16 +237,19 @@ function staticWIHint() {
 // 这里钩住发往 custom 接口的 fetch:记下每轮「实际发出去」的消息体和上游响应里的缓存用量,
 // 把「我们发的前缀没变」和「上游回 0 缓存」摆在一起,零缓存是谁的锅一目了然。
 const UP = {
-    calls: 0, read: null, write: null, pct: null, changedAt: null, lastMsgs: null,
+    calls: 0, read: null, write: null, pct: null, changedAt: null,
     hooked: false, stillHooked: false, wrapErr: '', ref: null,
     hosts: [], lastPath: '', seenPosts: [],
     replaced: 0, lastReplacedAt: '',
+    hist: [],       // 1.7.15:最近6次捕获 {t,n,tag,pct,changedAt,read,write,model,id3}
+    lastRec: null,
+    lastByTag: {},  // tag -> 上一次该类型请求的消息数组(主聊天跟主聊天比,手机跟手机比)
 };
 
-function upstreamCompare(msgs) {
+function upstreamCompare(msgs, tag) {
     const cur = msgs.map(m => `${m.role}|${m.content ?? ''}`);
-    const prev = UP.lastMsgs;
-    UP.lastMsgs = cur;
+    const prev = UP.lastByTag[tag];
+    UP.lastByTag[tag] = cur;
     if (!prev) { UP.pct = null; UP.changedAt = null; return; }
     const total = cur.reduce((a, s) => a + s.length, 0) || 1;
     let same = 0, k = 0;
@@ -262,9 +265,25 @@ function upstreamCompare(msgs) {
     UP.changedAt = k < cur.length ? k + 1 : null;
 }
 
+// 给请求分类:主聊天带简报块;手机子请求带手机私聊协议;摘要子请求带摘要协议
+function requestTag(msgs) {
+    const txt = msgs.slice(0, 4).map(m => String(m.content || '').slice(0, 300)).join(' ');
+    if (/手机私聊|手机聊天|pocket_status/.test(txt)) return '手机';
+    if (/〔记忆系统私密简报/.test(txt)) return '主聊天';
+    if (/【摘要|进行摘要|摘要请求/.test(txt)) return '摘要';
+    return '其他';
+}
+
 function readUsage(json) {
     const u = json?.usage;
     if (!u) return;
+    const rec = UP.lastRec;
+    if (rec) {
+        if (rec.read == null) rec.read = u.prompt_cache_hit_tokens ?? u.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? null;
+        if (rec.write == null) rec.write = u.prompt_cache_write_tokens ?? u.prompt_tokens_details?.cache_creation_tokens ?? u.cache_creation_input_tokens ?? null;
+        if (!rec.model && typeof json.model === 'string') rec.model = json.model;
+        if (!rec.id3 && typeof json.id === 'string') rec.id3 = json.id.slice(0, 8);
+    }
     if (UP.read == null) UP.read = u.prompt_cache_hit_tokens ?? u.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? null;
     if (UP.write == null) UP.write = u.prompt_cache_write_tokens ?? u.prompt_tokens_details?.cache_creation_tokens ?? u.cache_creation_input_tokens ?? null;
 }
@@ -313,7 +332,15 @@ function wrapFetch() {
                 if (typeof body === 'string') {
                     try {
                         const msgs = JSON.parse(body)?.messages;
-                        if (Array.isArray(msgs) && msgs.length) { upstreamCompare(msgs); UP.calls++; UP.read = null; UP.write = null; }
+                        if (Array.isArray(msgs) && msgs.length) {
+                            const tag = requestTag(msgs);
+                            upstreamCompare(msgs, tag);
+                            UP.calls++; UP.read = null; UP.write = null;
+                            const rec = { t: new Date().toTimeString().slice(0, 8), n: msgs.length, tag, pct: UP.pct, changedAt: UP.changedAt, read: null, write: null, model: '', id3: '' };
+                            UP.lastRec = rec;
+                            UP.hist.unshift(rec);
+                            if (UP.hist.length > 6) UP.hist.pop();
+                        }
                     } catch { /* 非JSON不管 */ }
                 } else if (body && typeof body.getReader === 'function') {
                     // body 是流:tee 出一份读,原流照发
@@ -328,7 +355,15 @@ function wrapFetch() {
                         }
                         try {
                             const msgs = JSON.parse(chunks)?.messages;
-                            if (Array.isArray(msgs) && msgs.length) { upstreamCompare(msgs); UP.calls++; UP.read = null; UP.write = null; }
+                            if (Array.isArray(msgs) && msgs.length) {
+                                const tag = requestTag(msgs);
+                                upstreamCompare(msgs, tag);
+                                UP.calls++; UP.read = null; UP.write = null;
+                                const rec = { t: new Date().toTimeString().slice(0, 8), n: msgs.length, tag, pct: UP.pct, changedAt: UP.changedAt, read: null, write: null, model: '', id3: '' };
+                                UP.lastRec = rec;
+                                UP.hist.unshift(rec);
+                                if (UP.hist.length > 6) UP.hist.pop();
+                            }
                         } catch { /* 读不了就算了 */ }
                     } catch { /* 观察失败不影响请求 */ }
                 }
@@ -380,10 +415,13 @@ function hookUpstreamProbe() {
 }
 
 function upJudge() {
-    if (UP.calls === 0) return '还没捕获到发往本接口的请求';
-    if (UP.read == null) return '接口响应里没有缓存用量字段(中转没透传),看糖果铺后台吧';
-    if (UP.read > 0) return '上游给了缓存,命中正常';
-    if ((UP.pct ?? 0) >= 50) return '实发前缀一半以上没变,上游却 0 缓存 → 上游问题(节点轮换/中转改写),不是提示词的锅';
+    // 1.7.15:优先按主聊天判定——手机/摘要子请求的缓存跟主聊天不是一回事
+    const rec = UP.hist.find(r => r.tag === '主聊天') || UP.hist[0];
+    if (!rec) return '还没捕获到发往本接口的请求';
+    if (rec.tag !== '主聊天') return `只捕获到「${rec.tag}」子请求,还没见到主聊天请求`;
+    if (rec.read == null) return '主聊天响应里没有缓存用量字段(中转没透传),拿账单对照';
+    if (rec.read > 0) return `上游给了缓存(读${rec.read}),命中正常`;
+    if ((rec.pct ?? 0) >= 50) return '实发前缀一半以上没变,上游却 0 缓存 → 上游问题(节点轮换/中转改写),不是提示词的锅';
     return '本轮实发内容本身有变(见断点),0 缓存是提示词变化所致';
 }
 
@@ -738,7 +776,8 @@ async function buildReport() {
         `柏宝书特判：历史摘要 ${s.baibaiHistory ? '变了就挪尾' : '保留顶部'}｜状态快照 / 向量召回 变了就挪尾｜历史摘要本轮在变：${BAIBAI_STAT.historyChanging ? '是' : '无/未检测'}`,
         `本聊天里检测到在变、已挪走的常驻条目：${vol.length ? vol.join('、') : '无'}`,
         `建议挪到聊天前的大世界书（内容几轮不变却贴楼、每轮白付全价）：${staticWIHint()}`,
-        `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了(下次检查会抢回)') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}${UP.replaced ? `｜被换掉过${UP.replaced}次,最近${UP.lastReplacedAt}` : ''}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${(oai.custom_url || '') ? (UP.hosts.some(h => h === String(oai.custom_url).split('/')[2]) ? '｜与custom_url一致' : '｜与custom_url不同!') : ''}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + '/' + maskPathBrief(x.split('/').slice(1).join('/'))).join(' ') || '无'}｜本轮实发前缀与上轮一致 ${UP.pct === null ? '首轮无对比' : UP.pct + '%' + (UP.changedAt ? `(从第${UP.changedAt}条变)` : '')}｜上游缓存 读取=${UP.read ?? '无字段'} 写入=${UP.write ?? '无字段'}｜判定：${upJudge()}`,
+        `上游校验：探针${UP.hooked ? (globalThis.fetch === UP.ref ? '在' : '被别的插件换掉了(下次检查会抢回)') : '未装上' + (UP.wrapErr ? `(${UP.wrapErr})` : '')}${UP.replaced ? `｜被换掉过${UP.replaced}次,最近${UP.lastReplacedAt}` : ''}｜捕获请求 ${UP.calls} 次｜主机 ${UP.hosts.map(maskHost).join(',') || '无'}${(oai.custom_url || '') ? (UP.hosts.some(h => h === String(oai.custom_url).split('/')[2]) ? '｜与custom_url一致' : '｜与custom_url不同!') : ''}｜最近路径 ${UP.lastPath || '无'}｜POST请求 ${UP.seenPosts.map(x => maskHost(x.split('/')[0]) + '/' + maskPathBrief(x.split('/').slice(1).join('/'))).join(' ') || '无'}｜判定：${upJudge()}`,
+        `捕获明细：${UP.hist.length ? UP.hist.map(r => `${r.t} ${r.tag} ${r.n}条 前缀${r.pct === null ? '-' : r.pct + '%'} 读${r.read ?? '-'} 写${r.write ?? '-'}${r.model ? ` ${r.model}` : ''}${r.id3 ? ` ${r.id3}` : ''}`).join('｜') : '无'}`,
         `最近 ${CHECK.history.length} 轮体检（前缀不变%）：`,
         ...CHECK.history.map((h, i) => `  ${i + 1}. ${h.pct}%` + (h.at ? `，从第 ${h.at}/${h.n} 条开始变` : '') + (h.who ? `（${h.who}）` : '') + (h.ok ? '' : ' ⚠')),
         ...(CHECK.dbg && CHECK.dbg.at ? [
