@@ -427,6 +427,7 @@ function wrapFetch() {
                     if (tag === '主聊天') {
                         // 1.7.21:保活续命的数据来源——最后一轮主聊天的消息体+稳定前缀长度
                         UP.mainInFlight = (UP.mainInFlight || 0) + 1;
+                        UP.mainInFlightAt = t0;   // 1.7.27:计数清零超时自愈用
                         UP.lastUserAt = t0;
                         // 1.7.24:原请求的 headers 一并记下(可能带鉴权),保活重发必须原样带上,
                         // 否则直连网关的请求无头重发会被拒,保活永远失败
@@ -469,7 +470,13 @@ function wrapFetch() {
             // 流式(SSE)和非流式都能读到用量:先按整段JSON,不行就扫最后的 data: 行
             // 1.7.26:clone 若被别的包装抢读而抛错,也要把 mainInFlight 减回去,否则保活会被「生成中」永久挡住
             try {
-                res.clone().text().then((t) => fillRecFromText(myRec, t)).catch(() => { /* 观察失败不影响请求 */ })
+                // 1.7.27:读全文加5分钟超时——个别响应流对 clone 永不收尾(明细里表现是「读-」且无响应),
+                // text() 会一直挂起,finally 减计数永不执行,保活被「生成中」永久挡死。超时兜底走catch减计数。
+                const timed = Promise.race([
+                    res.clone().text(),
+                    new Promise((_, rej) => setTimeout(() => rej(new Error('读响应超时')), 5 * 60 * 1000)),
+                ]);
+                timed.then((t) => fillRecFromText(myRec, t)).catch(() => { /* 观察失败不影响请求 */ })
                     .finally(() => { if (myRec && myRec.tag === '主聊天') UP.mainInFlight = Math.max(0, (UP.mainInFlight || 0) - 1); });
             } catch {
                 if (myRec && myRec.tag === '主聊天') UP.mainInFlight = Math.max(0, (UP.mainInFlight || 0) - 1);
@@ -515,7 +522,12 @@ function sendKeepAlive() {
     const msgs = lm.data.messages;
     const n = UP.lastStableCount > 0 ? UP.lastStableCount : Math.max(0, msgs.length - 1);
     if (n <= 0 || n >= msgs.length) { KA.lastSkip = '稳定前缀条数异常,不发'; return; }
-    const body = Object.assign({}, lm.data, { messages: msgs.slice(0, n).concat({ role: 'user', content: '…' }), max_tokens: 1 });
+    // 1.7.27:前缀末尾若已是user消息,再拼一条user会形成连续同角色消息,网关直接400拒收(实测 {"error":true})
+    const tailMsg = (msgs[n - 1] && msgs[n - 1].role === 'user') ? [] : [{ role: 'user', content: '…' }];
+    // stream改false拿整段JSON响应,用量解析不用扫SSE;max_tokens提到16(思维模型下限过小会被拒);
+    // 剔除stream_options/tools/tool_choice,避免非流式+16token下触发工具调用或参数冲突
+    const body = Object.assign({}, lm.data, { messages: msgs.slice(0, n).concat(tailMsg), max_tokens: 16, stream: false });
+    delete body.stream_options; delete body.tools; delete body.tool_choice;
     // 1.7.24:带上原始请求的 headers(可能含鉴权),只覆盖 Content-Type——无头重发会被网关拒收
     const init = { method: 'POST', headers: Object.assign({}, lm.headers || {}, { 'Content-Type': 'application/json' }), body: JSON.stringify(body), __cfKeepAlive: true };
     globalThis.fetch(lm.url, init).then((res) => {
@@ -583,6 +595,8 @@ function keepAliveTick() {
         return;
     }
     if (now - UP.lastUserAt < 180000) { KA.lastSkip = `上一轮真请求未满3分钟,缓存还活着(${Math.round((180000 - (now - UP.lastUserAt)) / 1000)}秒后可续)`; return; }
+    // 1.7.27:生成中计数若6分钟还没归零(个别响应流对clone永不收尾),强制复位,别让保活永久让路
+    if ((UP.mainInFlight || 0) > 0 && now - (UP.mainInFlightAt || 0) > 6 * 60 * 1000) { UP.mainInFlight = 0; KA.lastSkip = '生成中计数超时,已强制复位'; }
     if ((UP.mainInFlight || 0) > 0) { KA.lastSkip = '生成中,让路'; return; }
     if (now - KA.lastAt < 180000) { KA.lastSkip = '距上次续命未满3分钟'; return; }
     KA.lastSkip = '已放行(发出中)';
@@ -1166,7 +1180,7 @@ function addSettingsUi() {
           <label class="checkbox_label"><input id="cf_stable_front" type="checkbox"> 贴楼静态槽挪前：连续2轮不变的深度0注入槽挪进主提示词</label>
           <small>酒馆把深度0的多条注入槽拼成一条尾消息（状态快照+时间锚点+口袋手机+新状态栏规则≈1.4万字），只有状态快照每轮在变，其余内容稳定却陪它每轮全价重付。开启后：连续2轮内容不变的贴楼槽（≥500字）自动挪进主提示词并入缓存前缀，每轮在变的状态快照留在末尾。前缀预计从71%提到约89%。柏宝书每轮会重置槽位，本插件每轮重新挪。</small>
           <label class="checkbox_label"><input id="cf_keepalive" type="checkbox"> 保活续命：每3分钟重发稳定前缀，让上游缓存不过期</label>
-          <small>谷歌隐式缓存约4分钟就过期。开启后，插件每3分钟把上一轮主聊天的「稳定前缀」原样重发一次（max_tokens=1），把上游缓存续上；你1小时内没发消息就自动关闭，防人走了还在烧钱。只对主聊天接口生效，不碰副API/摘要；生成中不会发，不会撞请求。注意：通道给缓存时每次≈¥0.01（缓存读价1/20），通道不给缓存时每次≈前缀全价（¥0.1+）；连续3次「缓存读=0」或6次读不到用量会自动关闭。</small>
+          <small>谷歌隐式缓存约4分钟就过期。开启后，插件每3分钟把上一轮主聊天的「稳定前缀」原样重发一次（非流式、max_tokens=16），把上游缓存续上；你1小时内没发消息就自动关闭，防人走了还在烧钱。只对主聊天接口生效，不碰副API/摘要；生成中不会发，不会撞请求。保活请求会出现在用量记录里（输入≈前缀token数）：命中时单次约¥0.01~0.02，通道不给缓存时≈前缀全价（¥0.1+）；连续3次「缓存读=0」或6次读不到用量会自动关闭。</small>
           <label class="checkbox_label"><input id="cf_claude" type="checkbox"> 自定义接口用 Claude 时自动开缓存</label>
           <small>"自定义（OpenAI 兼容）"连 Claude 模型时，自动打缓存标记（system + 聊天记录滚动缓存）。接口要认这个标记才生效；用"Claude"接口的请改 config.yaml。</small>
           <label class="checkbox_label"><input id="cf_1h" type="checkbox"> 用 1 小时缓存</label>
