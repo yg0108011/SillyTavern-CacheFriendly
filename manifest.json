@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "",
     "author": "大白 & 银狐",
-    "version": "1.7.25",
+    "version": "1.7.26",
     "homePage": "https://github.com/yg0108011/SillyTavern-CacheFriendly",
     "generate_interceptor": "cacheFriendly_interceptor"
 }
